@@ -1,19 +1,39 @@
 import { useState } from 'react';
-import { Award, Clock, Cpu, Database, Layers, Sparkles, Target } from 'lucide-react';
+import { Award, Clock, Cpu, Database, Flame, Layers, Sparkles, Target } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { RetrievalReport } from '../../types';
 
 interface Props {
+  hardReport?: RetrievalReport;
   bgeReport?: RetrievalReport;
   offlineReport?: RetrievalReport;
 }
 
-export default function RetrievalBenchmarkPanel({ bgeReport, offlineReport }: Props) {
-  const [selectedSource, setSelectedSource] = useState<'bge' | 'offline'>(bgeReport ? 'bge' : 'offline');
+type SourceKey = 'hard' | 'bge' | 'offline';
 
-  const activeSource: 'bge' | 'offline' =
-    selectedSource === 'bge' && bgeReport ? 'bge' : offlineReport ? 'offline' : 'bge';
-  const retrieval = activeSource === 'bge' ? bgeReport : offlineReport;
+const CATEGORY_LABELS: Record<string, string> = {
+  colloquial_paraphrase: '口语无术语转述 (Colloquial)',
+  cross_lingual: '跨语言双语查询 (Cross-Lingual)',
+  disambiguation_negation: '排除混淆与对比 (Disambiguation)',
+  exact_technical: '精确报错与配置符 (Exact Term)',
+};
+
+export default function RetrievalBenchmarkPanel({ hardReport, bgeReport, offlineReport }: Props) {
+  const [selectedSource, setSelectedSource] = useState<SourceKey | null>(null);
+
+  const defaultSource: SourceKey = hardReport ? 'hard' : bgeReport ? 'bge' : 'offline';
+  const candidateSource = selectedSource ?? defaultSource;
+  const activeSource: SourceKey =
+    candidateSource === 'hard' && hardReport
+      ? 'hard'
+      : candidateSource === 'bge' && bgeReport
+        ? 'bge'
+        : offlineReport && candidateSource === 'offline'
+          ? 'offline'
+          : defaultSource;
+
+  const retrieval =
+    activeSource === 'hard' ? hardReport : activeSource === 'bge' ? bgeReport : offlineReport;
 
   if (!retrieval) {
     return (
@@ -32,13 +52,26 @@ export default function RetrievalBenchmarkPanel({ bgeReport, offlineReport }: Pr
     retrieval.results[0],
   );
 
-  const bgeRerank = bgeReport?.results.find((r) => r.mode === 'hybrid_rerank');
-  const offRerank = offlineReport?.results.find((r) => r.mode === 'hybrid_rerank');
+  const bm25Row = retrieval.results.find((r) => r.mode === 'bm25');
+  const rerankRow = retrieval.results.find((r) => r.mode === 'hybrid_rerank');
+  const categoryKeys = Object.keys(rerankRow?.by_category || bm25Row?.by_category || {});
 
   return (
     <div className="space-y-5">
       <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
-        <div className="inline-flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#09090B]/70 p-1">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.08] bg-[#09090B]/70 p-1">
+          <button
+            onClick={() => setSelectedSource('hard')}
+            disabled={!hardReport}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              activeSource === 'hard'
+                ? 'bg-indigo-500/20 text-indigo-200 ring-1 ring-indigo-400/30'
+                : 'text-zinc-400 hover:text-zinc-200 disabled:opacity-40'
+            }`}
+          >
+            <Flame className="h-3.5 w-3.5 text-amber-300" />
+            困难压力集 Hard-Negative (90文档/50问)
+          </button>
           <button
             onClick={() => setSelectedSource('bge')}
             disabled={!bgeReport}
@@ -49,7 +82,7 @@ export default function RetrievalBenchmarkPanel({ bgeReport, offlineReport }: Pr
             }`}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            GPU BGE-M3 + Reranker (Phase 5)
+            标准集 GPU BGE-M3 (Phase 5)
           </button>
           <button
             onClick={() => setSelectedSource('offline')}
@@ -64,14 +97,14 @@ export default function RetrievalBenchmarkPanel({ bgeReport, offlineReport }: Pr
           </button>
         </div>
 
-        {bgeRerank && offRerank && (
+        {bm25Row && rerankRow && (
           <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-300 tabular-nums">
             <span className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-emerald-300">
-              hybrid_rerank Recall@1: {(offRerank.recall_at_1 * 100).toFixed(1)}% →{' '}
-              {(bgeRerank.recall_at_1 * 100).toFixed(1)}%
+              BM25 → Hybrid Rerank R@1: {(bm25Row.recall_at_1 * 100).toFixed(1)}% →{' '}
+              {(rerankRow.recall_at_1 * 100).toFixed(1)}%
             </span>
             <span className="rounded-lg border border-sky-500/25 bg-sky-500/10 px-2.5 py-1 text-sky-300">
-              nDCG@5: {offRerank.ndcg_at_5.toFixed(4)} → {bgeRerank.ndcg_at_5.toFixed(4)}
+              nDCG@5: {bm25Row.ndcg_at_5.toFixed(4)} → {rerankRow.ndcg_at_5.toFixed(4)}
             </span>
           </div>
         )}
@@ -114,7 +147,7 @@ export default function RetrievalBenchmarkPanel({ bgeReport, offlineReport }: Pr
 
           <div className="surface-card rounded-2xl p-4">
             <div className="flex items-center justify-between text-xs text-zinc-400">
-              <span>P50 检索耗时</span>
+              <span>最优模式 P50 耗时</span>
               <Clock className="h-4 w-4 text-amber-300" />
             </div>
             <div className="mt-2 font-mono text-2xl font-semibold tracking-tight text-zinc-50 tabular-nums">
@@ -131,7 +164,7 @@ export default function RetrievalBenchmarkPanel({ bgeReport, offlineReport }: Pr
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-zinc-100">
-              Golden Dataset 检索质量对比（{retrieval.query_count} 条查询 / {retrieval.corpus_size} 篇 Runbook）
+              检索质量对比（{retrieval.query_count} 条查询 / {retrieval.corpus_size} 篇 Runbook）
             </h3>
             <p className="mt-0.5 text-xs text-zinc-500">评估时间：{retrieval.evaluated_at}</p>
           </div>
@@ -215,6 +248,54 @@ export default function RetrievalBenchmarkPanel({ bgeReport, offlineReport }: Pr
             </tbody>
           </table>
         </div>
+
+        {categoryKeys.length > 0 && (
+          <div className="mt-6">
+            <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              按查询难度分类 Recall@1 拆解
+            </h4>
+            <div className="overflow-x-auto rounded-xl border border-white/[0.07]">
+              <table className="w-full text-left font-mono text-xs text-zinc-300 tabular-nums">
+                <thead className="border-b border-white/[0.08] bg-white/[0.02] text-[11px] uppercase tracking-wider text-zinc-400">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">Category</th>
+                    <th className="px-4 py-2.5 font-medium">Cases</th>
+                    {retrieval.results.map((r) => (
+                      <th key={r.mode} className="px-4 py-2.5 font-medium">
+                        {r.mode}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.06]">
+                  {categoryKeys.map((cat) => {
+                    const casesCount = retrieval.results[0]?.by_category?.[cat]?.cases ?? 0;
+                    return (
+                      <tr key={cat} className="hover:bg-white/[0.02]">
+                        <td className="px-4 py-2.5 font-sans text-xs text-zinc-200">
+                          {CATEGORY_LABELS[cat] ?? cat}
+                        </td>
+                        <td className="px-4 py-2.5 text-zinc-400">{casesCount}</td>
+                        {retrieval.results.map((r) => {
+                          const val = r.by_category?.[cat]?.recall_at_1 ?? 0;
+                          const isTop = bestRow && r.mode === bestRow.mode;
+                          return (
+                            <td
+                              key={r.mode}
+                              className={`px-4 py-2.5 ${isTop ? 'font-semibold text-indigo-200' : 'text-zinc-300'}`}
+                            >
+                              {(val * 100).toFixed(1)}%
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

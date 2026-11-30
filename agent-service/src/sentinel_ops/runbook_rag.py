@@ -21,6 +21,7 @@ RetrievalMode = Literal["bm25", "pgvector_dense", "hybrid_rrf", "hybrid_rerank"]
 
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-/+#]*")
 _CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_PG_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 
 # Domain-specific anchor map used ONLY by the offline projection baseline so zero-GPU
 # unit tests remain deterministic and self-contained. Real BGE-M3 uses OpenAICompatibleEmbedder.
@@ -206,28 +207,43 @@ class OfflineProjectionEmbedder:
 class OpenAICompatibleEmbedder:
     """Calls an OpenAI-compatible /v1/embeddings endpoint (e.g. local RTX 4060 BGE-M3)."""
 
-    def __init__(self, base_url: str, model: str = "BAAI/bge-m3", api_key: str = "", timeout: float = 20.0, dimension: int = 1024):
+    def __init__(
+        self,
+        base_url: str,
+        model: str = "BAAI/bge-m3",
+        api_key: str = "",
+        timeout: float = 60.0,
+        dimension: int = 1024,
+        batch_size: int = 24,
+    ):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
         self.dimension = dimension
+        self.batch_size = max(1, batch_size)
         self.backend_name = f"openai-compatible:{model}"
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        vectors: list[list[float]] = []
         with httpx.Client(timeout=self.timeout, trust_env=False) as client:
-            resp = client.post(
-                f"{self.base_url}/embeddings",
-                json={"model": self.model, "input": texts},
-                headers=headers,
-            )
-            resp.raise_for_status()
-            items = resp.json()["data"]
-            items.sort(key=lambda row: row["index"])
-            return [row["embedding"] for row in items]
+            for start in range(0, len(texts), self.batch_size):
+                chunk = texts[start : start + self.batch_size]
+                resp = client.post(
+                    f"{self.base_url}/embeddings",
+                    json={"model": self.model, "input": chunk},
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                items = resp.json()["data"]
+                items.sort(key=lambda row: row["index"])
+                vectors.extend(row["embedding"] for row in items)
+        return vectors
 
 
 class Reranker(Protocol):
@@ -267,7 +283,7 @@ class OfflineCrossFeatureReranker:
 class HttpReranker:
     """Calls a BGE-Reranker-v2-m3 /rerank HTTP endpoint."""
 
-    def __init__(self, endpoint_url: str, model: str = "BAAI/bge-reranker-v2-m3", api_key: str = "", timeout: float = 20.0):
+    def __init__(self, endpoint_url: str, model: str = "BAAI/bge-reranker-v2-m3", api_key: str = "", timeout: float = 45.0):
         self.endpoint_url = endpoint_url
         self.model = model
         self.api_key = api_key
@@ -328,7 +344,10 @@ class PgVectorRunbookStore:
         embedder: DenseEmbedder | None = None,
         reranker: Reranker | None = None,
         rrf_k: int = 60,
+        table_name: str = "runbook_chunks",
     ):
+        if not _PG_IDENT_RE.match(table_name):
+            raise ValueError(f"Invalid PostgreSQL table_name: {table_name!r}")
         self.documents = documents
         self._by_id = {doc.doc_id: doc for doc in documents}
         self._idx_by_id = {doc.doc_id: idx for idx, doc in enumerate(documents)}
@@ -338,6 +357,7 @@ class PgVectorRunbookStore:
         self.reranker: Reranker = reranker or OfflineCrossFeatureReranker()
         self.bm25 = BM25Index(documents)
         self.rrf_k = rrf_k
+        self.table_name = table_name
         self._memory_vectors: list[list[float]] | None = None
         self._pg_indexed = False
 
@@ -350,13 +370,21 @@ class PgVectorRunbookStore:
         pg_pool: ConnectionPool | None = None,
         embedder: DenseEmbedder | None = None,
         reranker: Reranker | None = None,
+        table_name: str = "runbook_chunks",
     ) -> PgVectorRunbookStore:
         if corpus_path is not None:
             raw = json.loads(Path(corpus_path).read_text(encoding="utf-8"))
         else:
             raw = json.loads(files("sentinel_ops").joinpath("knowledge/runbooks.json").read_text(encoding="utf-8"))
         docs = [RunbookDocument.model_validate(item) for item in raw]
-        return cls(docs, postgres_dsn=postgres_dsn, pg_pool=pg_pool, embedder=embedder, reranker=reranker)
+        return cls(
+            docs,
+            postgres_dsn=postgres_dsn,
+            pg_pool=pg_pool,
+            embedder=embedder,
+            reranker=reranker,
+            table_name=table_name,
+        )
 
     @property
     def _has_pg(self) -> bool:
@@ -364,6 +392,7 @@ class PgVectorRunbookStore:
 
     def ensure_schema(self) -> None:
         dim = self.embedder.dimension
+        tbl = self.table_name
         with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
             with conn.cursor() as cur:
                 cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
@@ -371,7 +400,7 @@ class PgVectorRunbookStore:
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
-                    CREATE TABLE IF NOT EXISTS runbook_chunks (
+                    CREATE TABLE IF NOT EXISTS {tbl} (
                         doc_id TEXT PRIMARY KEY,
                         category TEXT NOT NULL,
                         title TEXT NOT NULL,
@@ -383,9 +412,9 @@ class PgVectorRunbookStore:
                     """
                 )
                 cur.execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS idx_runbook_chunks_hnsw
-                    ON runbook_chunks USING hnsw (embedding vector_cosine_ops)
+                    f"""
+                    CREATE INDEX IF NOT EXISTS idx_{tbl}_hnsw
+                    ON {tbl} USING hnsw (embedding vector_cosine_ops)
                     """
                 )
 
@@ -394,12 +423,13 @@ class PgVectorRunbookStore:
             self._memory_vectors = self.embedder.embed_texts([d.searchable_text() for d in self.documents])
             return len(self.documents)
 
+        tbl = self.table_name
         self.ensure_schema()
         if not force:
             with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT count(*) FROM runbook_chunks WHERE embedding_model = %s",
+                        f"SELECT count(*) FROM {tbl} WHERE embedding_model = %s",
                         (self.embedder.backend_name,),
                     )
                     row = cur.fetchone()
@@ -412,8 +442,8 @@ class PgVectorRunbookStore:
             with conn.cursor() as cur:
                 for doc, vec in zip(self.documents, vectors):
                     cur.execute(
-                        """
-                        INSERT INTO runbook_chunks (doc_id, category, title, payload_json, embedding_model, embedding, updated_at)
+                        f"""
+                        INSERT INTO {tbl} (doc_id, category, title, payload_json, embedding_model, embedding, updated_at)
                         VALUES (%s, %s, %s, %s::jsonb, %s, %s, NOW())
                         ON CONFLICT (doc_id) DO UPDATE SET
                             category = EXCLUDED.category,
@@ -438,14 +468,15 @@ class PgVectorRunbookStore:
     def _dense_search_pgvector(self, query: str, limit: int, category: str | None = None) -> list[tuple[int, float]]:
         if not self._pg_indexed:
             self.index_corpus()
+        tbl = self.table_name
         q_vec = self.embedder.embed_texts([query])[0]
         with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
             with conn.cursor() as cur:
                 if category:
                     cur.execute(
-                        """
+                        f"""
                         SELECT doc_id, 1.0 - (embedding <=> %s::vector) AS cosine_sim
-                        FROM runbook_chunks
+                        FROM {tbl}
                         WHERE category = %s
                         ORDER BY embedding <=> %s::vector
                         LIMIT %s
@@ -454,9 +485,9 @@ class PgVectorRunbookStore:
                     )
                 else:
                     cur.execute(
-                        """
+                        f"""
                         SELECT doc_id, 1.0 - (embedding <=> %s::vector) AS cosine_sim
-                        FROM runbook_chunks
+                        FROM {tbl}
                         ORDER BY embedding <=> %s::vector
                         LIMIT %s
                         """,

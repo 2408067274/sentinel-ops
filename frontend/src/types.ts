@@ -173,6 +173,13 @@ export interface KnowledgeSearchResponse {
   hits: RunbookHit[];
 }
 
+export interface RetrievalCategoryMetrics {
+  cases: number;
+  recall_at_1: number;
+  mrr_at_5: number;
+  ndcg_at_5: number;
+}
+
 export interface RetrievalBenchmarkRow {
   mode: string;
   cases: number;
@@ -183,6 +190,7 @@ export interface RetrievalBenchmarkRow {
   ndcg_at_5: number;
   latency_p50_ms: number;
   latency_p95_ms: number;
+  by_category?: Record<string, RetrievalCategoryMetrics>;
 }
 
 export interface RetrievalReport {
@@ -285,6 +293,7 @@ export interface ModelComparisonReport {
 export interface BenchmarksReportsMap {
   'phase2-retrieval-eval.json'?: RetrievalReport;
   'phase5-retrieval-bge.json'?: RetrievalReport;
+  'phase5-retrieval-hard-bge.json'?: RetrievalReport;
   'phase5-agent-eval.json'?: AgentEvalReport;
   'phase5-model-comparison.json'?: ModelComparisonReport;
   'phase5-vllm-vs-deepseek.json'?: ModelComparisonReport;

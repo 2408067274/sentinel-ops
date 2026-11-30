@@ -171,8 +171,11 @@ sentinel-ops/
 │   │   ├── evaluate_runbook_retrieval.py  # RAG 离线/在线 Golden Dataset 评测脚本
 │   │   ├── evaluate_agent_e2e.py          # 8 场景实时 Agent E2E + Post-Check 评测脚本
 │   │   └── evaluate_model_comparison.py   # 多模型横向对比评测脚本 (Baseline vs Candidate)
-│   ├── evaluations/runbook-retrieval-golden.jsonl  # 20 条黄金评测集
-│   └── tests/                             # 21 个自动化测试（含 Mock LLM 驱动真实 MCP 的全链路验证）
+│   ├── evaluations/
+│   │   ├── runbook-retrieval-golden.jsonl # 20 条基础黄金评测集
+│   │   ├── runbook-hard-corpus.json       # 90 篇困难混淆语料（跨服务镜像/同层近似故障/SOP噪声）
+│   │   └── runbook-hard-eval.jsonl        # 50 条困难压测集（口语转述/跨语言/排他辨析/精确报错）
+│   └── tests/                             # 23 个自动化测试（含 Mock LLM 驱动真实 MCP 的全链路验证）
 │
 ├── frontend/                              # 【React 18 + TypeScript + Tailwind v4】排障作战室 UI
 │   ├── vite.config.ts                     # 开发服务器 (:35173) + /api 代理自动从 .env 注入 X-Internal-Token
@@ -202,7 +205,8 @@ sentinel-ops/
     ├── scripts/chaos_lab.py               # 命令行混沌压测与 Prometheus 快照验证工具
     ├── scripts/sentinel-dev.ps1           # Windows 一键管理 Docker/WSL、Backend、Frontend 生命周期
     ├── verification/phase2-retrieval-eval.json       # RAG 离线投影基线报告
-    ├── verification/phase5-retrieval-bge.json        # RAG GPU BGE-M3 + Reranker 实测报告
+    ├── verification/phase5-retrieval-bge.json        # RAG GPU BGE-M3 + Reranker 标准集报告
+    ├── verification/phase5-retrieval-hard-bge.json   # RAG 90文档/50问 困难压力集实测报告
     ├── verification/phase5-agent-eval.json           # 8 场景真实 Agent E2E 评测报告
     ├── verification/phase5-model-comparison.json     # DeepSeek-Flash vs V4-Pro 横向对比报告
     └── logs/                              # 靶场日志 order-service.jsonl 与 dev 进程输出日志
@@ -375,7 +379,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\sentinel-dev.ps1 -
 ### 7.2 不花 API 钱跑通全套测试
 
 ```powershell
-# 后端 21 个自动化测试（用 ScriptedAIOpsProvider 模拟 LLM，驱动真实数据库/Redis/MCP）
+# 后端 23 个自动化测试（用 ScriptedAIOpsProvider 模拟 LLM，驱动真实数据库/Redis/MCP）
 .\agent-service\.venv\Scripts\python.exe -m pytest agent-service\tests -v
 
 # 前端 TypeScript 类型检查与打包验证
@@ -398,7 +402,8 @@ cd frontend && npm run build
 
 | 评测维度 | 工具与实验条件 | 实测关键指标 |
 | --- | --- | --- |
-| **RAG 真实语义检索** (`phase5-retrieval-bge.json`) | RTX 4060 CUDA (`BAAI/bge-m3` + `bge-reranker-v2-m3`) + PG `pgvector` HNSW (20 查询 / 18 Runbook) | `pgvector_dense` / `hybrid_rrf` / `hybrid_rerank` Recall@1 与 nDCG@5 均从离线 `0.9500`/`0.9815` 提升至 **`1.0000`** |
+| **RAG 标准集真实检索** (`phase5-retrieval-bge.json`) | RTX 4060 CUDA (`BAAI/bge-m3` + `bge-reranker-v2-m3`) + PG `pgvector` HNSW (20 查询 / 18 Runbook) | `pgvector_dense` / `hybrid_rrf` / `hybrid_rerank` Recall@1 与 nDCG@5 均从离线 `0.9500`/`0.9815` 提升至 **`1.0000`** |
+| **RAG 困难压力集检索** (`phase5-retrieval-hard-bge.json`) | 90 篇混杂语料（跨服务镜像/同层近似故障/历史SOP）+ 50 条难问句（不修改数据集一次实测） | **阶梯提升验证**：`bm25` R@1 **`0.7000`** / `pgvector_dense` **`0.6600`** → `hybrid_rrf` **`0.8000`** (`R@5=1.0`) → `hybrid_rerank` **`0.8600`** (`R@3=1.0`, `nDCG@5=0.9431`)，排他辨析类提升 `+14.3 pp` |
 | **8 场景 Agent E2E** (`phase5-agent-eval.json`) | 真实靶场 + Redis/PG + `deepseek-flash` 串联 `F12/F11/F09/F04/F01/F08/F07/F02` | **`8/8` 全通过**：RCA `100.0%`、Action `100.0%`、Citation `100.0%`、Guardrail `100.0%`、Recovery `100.0%` (`6/6`)、P50 `16.53s` |
 | **多模型横向对比** (`phase5-model-comparison.json`) | `deepseek-flash` vs `deepseek-v4-pro` 同测 `F12,F11,F04,F08,F02` | 两模型均为 **`5/5` (`100.0%`)**；`deepseek-flash` P50 `15.94s` 对比 `v4-pro` `30.29s`，**速度快 `1.9x`**（Token 为后者 `1/1.16`） |
 

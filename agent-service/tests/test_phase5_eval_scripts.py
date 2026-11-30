@@ -166,6 +166,7 @@ def test_benchmarks_summary_exposes_all_phase5_reports():
     names = (
         "phase2-retrieval-eval.json",
         "phase5-retrieval-bge.json",
+        "phase5-retrieval-hard-bge.json",
         "phase5-agent-eval.json",
         "phase5-model-comparison.json",
     )
@@ -365,3 +366,36 @@ def test_execute_remediation_filters_extra_llm_params():
         assert captured["args"]["incident_id"] == "inc-param-filter-1"
     finally:
         llm.close()
+
+
+def test_hard_negative_corpus_and_eval_integrity():
+    from sentinel_ops.runbook_rag import PgVectorRunbookStore, RunbookDocument
+
+    eval_dir = Path(__file__).resolve().parents[1] / "evaluations"
+    corpus_path = eval_dir / "runbook-hard-corpus.json"
+    dataset_path = eval_dir / "runbook-hard-eval.jsonl"
+
+    raw_docs = json.loads(corpus_path.read_text(encoding="utf-8"))
+    docs = [RunbookDocument.model_validate(item) for item in raw_docs]
+    assert len(docs) >= 85
+    ids = {doc.doc_id for doc in docs}
+    assert len(ids) == len(docs)
+
+    cases = [json.loads(line) for line in dataset_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(cases) >= 50
+    cats = {case["category"] for case in cases}
+    assert {"colloquial_paraphrase", "cross_lingual", "disambiguation_negation", "exact_technical"}.issubset(cats)
+    for case in cases:
+        assert set(case["expected_doc_ids"]).issubset(ids), f"Invalid expected_doc_ids in {case['id']}"
+
+    store = PgVectorRunbookStore.load_default(corpus_path=corpus_path, postgres_dsn=None, table_name="runbook_hard_chunks")
+    assert len(store.documents) == len(docs)
+
+
+def test_pgvector_store_rejects_invalid_table_name():
+    import pytest
+
+    from sentinel_ops.runbook_rag import PgVectorRunbookStore
+
+    with pytest.raises(ValueError, match="table_name"):
+        PgVectorRunbookStore.load_default(postgres_dsn=None, table_name="runbook_chunks; DROP TABLE orders--")

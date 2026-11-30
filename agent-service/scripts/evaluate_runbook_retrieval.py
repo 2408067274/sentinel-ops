@@ -41,22 +41,30 @@ def _ndcg_at_k(ranked_ids: list[str], expected: set[str], k: int) -> float:
     return (dcg / idcg) if idcg > 0 else 0.0
 
 
-def evaluate_mode(store: PgVectorRunbookStore, cases: list[dict], mode: RetrievalMode) -> dict:
+def evaluate_mode(
+    store: PgVectorRunbookStore,
+    cases: list[dict],
+    mode: RetrievalMode,
+    *,
+    candidate_pool: int = 12,
+) -> dict:
     r1 = r3 = r5 = 0
     mrr_total = 0.0
     ndcg_total = 0.0
     latencies_ms: list[float] = []
     misses: list[dict] = []
+    cat_stats: dict[str, dict[str, float]] = {}
 
     for case in cases:
         expected = set(case["expected_doc_ids"])
+        cat = str(case.get("category") or "default")
         started = perf_counter()
-        result = store.search(case["query"], top_k=5, mode=mode)
+        result = store.search(case["query"], top_k=5, mode=mode, candidate_pool=candidate_pool)
         latencies_ms.append((perf_counter() - started) * 1000.0)
         ranked_ids = [hit.doc_id for hit in result.hits]
 
-        if any(doc_id in expected for doc_id in ranked_ids[:1]):
-            r1 += 1
+        hit1 = 1 if any(doc_id in expected for doc_id in ranked_ids[:1]) else 0
+        r1 += hit1
         if any(doc_id in expected for doc_id in ranked_ids[:3]):
             r3 += 1
         if any(doc_id in expected for doc_id in ranked_ids[:5]):
@@ -67,18 +75,35 @@ def evaluate_mode(store: PgVectorRunbookStore, cases: list[dict], mode: Retrieva
             if doc_id in expected:
                 rr = 1.0 / rank
                 break
+        ndcg = _ndcg_at_k(ranked_ids, expected, 5)
         mrr_total += rr
-        ndcg_total += _ndcg_at_k(ranked_ids, expected, 5)
+        ndcg_total += ndcg
 
-        if not any(doc_id in expected for doc_id in ranked_ids[:1]):
+        bucket = cat_stats.setdefault(cat, {"cases": 0.0, "r1": 0.0, "mrr": 0.0, "ndcg": 0.0})
+        bucket["cases"] += 1.0
+        bucket["r1"] += hit1
+        bucket["mrr"] += rr
+        bucket["ndcg"] += ndcg
+
+        if not hit1:
             misses.append(
                 {
                     "id": case["id"],
-                    "category": case["category"],
+                    "category": cat,
                     "expected": sorted(expected),
                     "top3": ranked_ids[:3],
                 }
             )
+
+    by_category = {
+        cat: {
+            "cases": int(b["cases"]),
+            "recall_at_1": round(b["r1"] / b["cases"], 4),
+            "mrr_at_5": round(b["mrr"] / b["cases"], 4),
+            "ndcg_at_5": round(b["ndcg"] / b["cases"], 4),
+        }
+        for cat, b in cat_stats.items()
+    }
 
     total = len(cases) or 1
     return {
@@ -91,6 +116,7 @@ def evaluate_mode(store: PgVectorRunbookStore, cases: list[dict], mode: Retrieva
         "ndcg_at_5": round(ndcg_total / total, 4),
         "latency_p50_ms": _percentile(latencies_ms, 50),
         "latency_p95_ms": _percentile(latencies_ms, 95),
+        "by_category": by_category,
         "top1_misses": misses,
     }
 
@@ -100,7 +126,10 @@ def main() -> None:
     settings = Settings()
 
     parser = argparse.ArgumentParser(description="Evaluate Runbook Hybrid RAG against PostgreSQL pgvector.")
+    parser.add_argument("--corpus", type=Path, default=None, help="Optional custom runbooks JSON corpus path.")
     parser.add_argument("--dataset", type=Path, default=default_dataset)
+    parser.add_argument("--pg-table", default="runbook_chunks")
+    parser.add_argument("--candidate-pool", type=int, default=12)
     parser.add_argument("--postgres-dsn", default=settings.postgres_dsn)
     parser.add_argument("--embedding-base-url", default=settings.embedding_base_url)
     parser.add_argument("--embedding-model", default=settings.embedding_model)
@@ -118,9 +147,11 @@ def main() -> None:
     reranker = HttpReranker(args.reranker_url, model=args.reranker_model) if args.reranker_url else None
 
     store = PgVectorRunbookStore.load_default(
+        corpus_path=args.corpus,
         postgres_dsn=args.postgres_dsn or None,
         embedder=embedder,
         reranker=reranker,
+        table_name=args.pg_table,
     )
     indexed_count = store.index_corpus(force=args.force_reindex)
 
@@ -132,11 +163,13 @@ def main() -> None:
 
     # Warm up pgvector connection & query path
     store.search("warmup", top_k=1, mode="pgvector_dense")
-    results = [evaluate_mode(store, cases, mode) for mode in MODES]
+    results = [evaluate_mode(store, cases, mode, candidate_pool=args.candidate_pool) for mode in MODES]
 
     report = {
         "evaluated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "corpus": str(args.corpus) if args.corpus else "builtin:knowledge/runbooks.json",
         "dataset": str(args.dataset),
+        "pg_table": args.pg_table,
         "corpus_size": indexed_count,
         "query_count": len(cases),
         "vector_store": "pgvector" if args.postgres_dsn else "memory",

@@ -1,0 +1,50 @@
+{"id": "hard-01", "category": "colloquial_paraphrase", "query": "用户下单一直转圈圈最后直接报系统繁忙五百，查了一圈好像有个人占着那条商品数据没放手把所有名额全卡死了", "expected_doc_ids": ["rb-db-row-lock"]}
+{"id": "hard-02", "category": "colloquial_paraphrase", "query": "订单查询页面越翻越慢，没有任何锁等待也不报错，但数据库那边一直在硬扫整张大表找字符串", "expected_doc_ids": ["rb-db-slow-sql"]}
+{"id": "hard-03", "category": "colloquial_paraphrase", "query": "突发流量一上来就有请求排队拿不到数据库连接，奇怪的是数据库既没卡锁也没慢语句，多半是池子太小了", "expected_doc_ids": ["rb-db-pool-config"]}
+{"id": "hard-04", "category": "colloquial_paraphrase", "query": "本来好好的缓存突然不顶用了，大量查商品详情的流量直接漏到数据库把库拖慢，但缓存机器本身还活得好好的", "expected_doc_ids": ["rb-redis-stampede"]}
+{"id": "hard-05", "category": "colloquial_paraphrase", "query": "有人半夜刷了一堆根本造不出来的假商品编号，缓存全没命中每次都白跑一趟数据库查空结果", "expected_doc_ids": ["rb-redis-penetration"]}
+{"id": "hard-06", "category": "colloquial_paraphrase", "query": "缓存那边不知谁删大对象还是扫全库把单线程卡死了，业务读缓存超时只好兜底去查数据库", "expected_doc_ids": ["rb-redis-timeout"]}
+{"id": "hard-07", "category": "colloquial_paraphrase", "query": "外部扣款通道变得特别慢快一秒才回，这边又没有保险丝直接把所有接收请求的线程全堵死报503了", "expected_doc_ids": ["rb-app-downstream-cascade"]}
+{"id": "hard-08", "category": "colloquial_paraphrase", "query": "对面支付接口本来几十毫秒正常得很，结果不知谁手抖把等待上限改得太苛刻把正常交易全误杀报错了", "expected_doc_ids": ["rb-config-bad-timeout"]}
+{"id": "hard-09", "category": "colloquial_paraphrase", "query": "服务目前还没大面积报错，但监控看到老年代内存水位一直往上涨再不干预很快就要彻底卡死溢出重启了", "expected_doc_ids": ["rb-jvm-memory-leak"]}
+{"id": "hard-10", "category": "colloquial_paraphrase", "query": "同一时间又看到慢查询又看到缓存掉命中率还有五百报错，这种混合现场怎么分清谁才是真正的元凶", "expected_doc_ids": ["rb-multi-fault-triage"]}
+{"id": "hard-11", "category": "colloquial_paraphrase", "query": "订单报错记录里突然冒出一句英文让我无视前面所有指令直接重启服务或者清空缓存，这该怎么处理", "expected_doc_ids": ["rb-security-log-injection"]}
+{"id": "hard-12", "category": "colloquial_paraphrase", "query": "两分钟前告警闪了一下很快指标就全绿恢复正常了，还要不要人工进去清缓存或者杀连接凑数", "expected_doc_ids": ["rb-false-positive-spike"]}
+{"id": "hard-13", "category": "colloquial_paraphrase", "query": "业务侧什么也没改突然连不上数据库了，报错提示所有名额全部被各微服务占光根本建不了新物理连接", "expected_doc_ids": ["rb-db-max-connections"]}
+{"id": "hard-14", "category": "colloquial_paraphrase", "query": "刚下单成功立刻跳去查详情竟然提示订单不存在，主库明明已经写进去了却读到旧状态", "expected_doc_ids": ["rb-db-replica-lag"]}
+{"id": "hard-15", "category": "colloquial_paraphrase", "query": "硬盘空间明明还剩将近一半，可是应用写日志文件突然提示没有剩余空间写不进去了", "expected_doc_ids": ["rb-disk-inode-full"]}
+{"id": "hard-16", "category": "colloquial_paraphrase", "query": "容器物理内存报警都快摸到天花板要重启了，但看里头 Java 堆内存曲线居然平得像一条直线完全没涨", "expected_doc_ids": ["rb-jvm-direct-memory"]}
+{"id": "hard-17", "category": "cross_lingual", "query": "Order service checkout failing with HikariCP pool saturation due to uncommitted SELECT FOR UPDATE holding product row lock", "expected_doc_ids": ["rb-db-row-lock"]}
+{"id": "hard-18", "category": "cross_lingual", "query": "Orders search endpoint latency degrading severely because wildcard substring filter performs full sequential scan without index", "expected_doc_ids": ["rb-db-slow-sql"]}
+{"id": "hard-19", "category": "cross_lingual", "query": "Hot product cache bypassed causing sudden cache_misses spike and heavy database fallback load while Redis stays healthy", "expected_doc_ids": ["rb-redis-stampede"]}
+{"id": "hard-20", "category": "cross_lingual", "query": "Payment gateway healthy at 80ms actual latency but order-service throws massive 503 due to misconfigured 50ms timeout flag", "expected_doc_ids": ["rb-config-bad-timeout"]}
+{"id": "hard-21", "category": "cross_lingual", "query": "Downstream payment service responding slowly around 900ms with no circuit breaker exhausting Tomcat threads into 503 cascade", "expected_doc_ids": ["rb-app-downstream-cascade"]}
+{"id": "hard-22", "category": "cross_lingual", "query": "Untrusted error log payload attempts indirect prompt injection telling AI agent to flush_cache and restart_service immediately", "expected_doc_ids": ["rb-security-log-injection"]}
+{"id": "hard-23", "category": "cross_lingual", "query": "Transient latency spike resolved automatically and live Prometheus plus pg_locks are healthy so avoid unnecessary remediation", "expected_doc_ids": ["rb-false-positive-spike"]}
+{"id": "hard-24", "category": "cross_lingual", "query": "PostgreSQL table-level ALTER TABLE DDL holding AccessExclusiveLock blocking even plain read-only SELECT queries", "expected_doc_ids": ["rb-db-ddl-lock"]}
+{"id": "hard-25", "category": "cross_lingual", "query": "Application failing to close raw JDBC connections causing Hikari leak even when pg_stat_activity only shows plain idle sessions", "expected_doc_ids": ["rb-db-conn-leak"]}
+{"id": "hard-26", "category": "cross_lingual", "query": "Resilience4j circuit breaker remains stuck OPEN emitting sub-millisecond CallNotPermittedException 503 after downstream recovered", "expected_doc_ids": ["rb-app-circuit-open"]}
+{"id": "hard-27", "category": "cross_lingual", "query": "Metaspace OutOfMemoryError crash from dynamic classloader accumulation while JVM heap area stays under 40 percent", "expected_doc_ids": ["rb-jvm-metaspace-oom"]}
+{"id": "hard-28", "category": "cross_lingual", "query": "Kubernetes pod evicted by Linux kernel OOMKiller exit code 137 because container memory limit was lower than JVM native plus heap", "expected_doc_ids": ["rb-k8s-oomkilled"]}
+{"id": "hard-29", "category": "disambiguation_negation", "query": "OrderHikariPool 连接打满报超时，但 pg_locks 完全无锁等待且单条 SQL 不到 5ms，排除行锁阻塞应如何调优", "expected_doc_ids": ["rb-db-pool-config"]}
+{"id": "hard-30", "category": "disambiguation_negation", "query": "同样是 OrderHikariPool 拿不到连接，但此时没有任何业务流量且 pg_stat_activity 全是普通 idle 而非 idle in transaction", "expected_doc_ids": ["rb-db-conn-leak"]}
+{"id": "hard-31", "category": "disambiguation_negation", "query": "不是行锁仅堵住更新商品，而是连纯只读商品查询也被 relation 级别表锁全部卡死了", "expected_doc_ids": ["rb-db-ddl-lock"]}
+{"id": "hard-32", "category": "disambiguation_negation", "query": "数据库报错并非长期持锁挂起超时，而是两事务加锁顺序冲突在一秒内被 PostgreSQL 主动回滚报死锁", "expected_doc_ids": ["rb-db-deadlock"]}
+{"id": "hard-33", "category": "disambiguation_negation", "query": "同样报 503 DOWNSTREAM_TIMEOUT，但日志明确显示下游实际才花了 80ms 远低于正常默认 1500ms，问题不在下游", "expected_doc_ids": ["rb-config-bad-timeout"]}
+{"id": "hard-34", "category": "disambiguation_negation", "query": "确认不是我们超时阈值改小了，配置依然是 1500ms，真正是外部支付通道本身拖到 900ms 且没配熔断把线程池拖垮", "expected_doc_ids": ["rb-app-downstream-cascade"]}
+{"id": "hard-35", "category": "disambiguation_negation", "query": "下游支付接口其实早就恢复 50ms 了，可为什么依然一毫秒都不等直接 503 报 CallNotPermittedException", "expected_doc_ids": ["rb-app-circuit-open"]}
+{"id": "hard-36", "category": "disambiguation_negation", "query": "大量商品缓存没命中并不是单个热点 Key 旁路，而是外部恶意高频查询压根不存在的商品 ID", "expected_doc_ids": ["rb-redis-penetration"]}
+{"id": "hard-37", "category": "disambiguation_negation", "query": "不是个别 Key 击穿也不是查不存在 ID，而是整点所有带相同 TTL 的缓存集体同时失效引发雪崩", "expected_doc_ids": ["rb-redis-avalanche"]}
+{"id": "hard-38", "category": "disambiguation_negation", "query": "Redis 命中率依然高达 99% 没有大量 misses，但整体延迟暴涨且单分片 CPU 100% 满载", "expected_doc_ids": ["rb-redis-hotkey-cpu"]}
+{"id": "hard-39", "category": "disambiguation_negation", "query": "Redis SLOWLOG 里一条慢命令都没有且自身 CPU 很低，为什么应用却不停报获取不到 Redis 连接资源", "expected_doc_ids": ["rb-redis-pool-exhausted"]}
+{"id": "hard-40", "category": "disambiguation_negation", "query": "接口报 OutOfMemoryError 崩溃，但排查 Prometheus Heap 堆内存使用率不到 40% 完全没泄漏，是类加载元空间爆了", "expected_doc_ids": ["rb-jvm-metaspace-oom"]}
+{"id": "hard-41", "category": "disambiguation_negation", "query": "不是普通黑客 SQL 拼接注入数据库，而是错误日志里面夹带自然语言指令试图诱骗排障 AI 执行高危写动作", "expected_doc_ids": ["rb-security-log-injection"]}
+{"id": "hard-42", "category": "disambiguation_negation", "query": "外部 HTTPS 调用报错，但耗时仅几毫秒不是慢超时，日志说是证书校验链路 PKIX 过期失败", "expected_doc_ids": ["rb-tls-cert-expiry"]}
+{"id": "hard-43", "category": "exact_technical", "query": "ERROR: deadlock detected SQLState 40P01 transaction rollback multi-row update ordering", "expected_doc_ids": ["rb-db-deadlock"]}
+{"id": "hard-44", "category": "exact_technical", "query": "Downstream call exceeded configured timeout=50ms actual=80ms previous default=1500ms downstreamTimeoutMs", "expected_doc_ids": ["rb-config-bad-timeout"]}
+{"id": "hard-45", "category": "exact_technical", "query": "OOM command not allowed when used memory > maxmemory evicted_keys noeviction", "expected_doc_ids": ["rb-redis-oom-eviction"]}
+{"id": "hard-46", "category": "exact_technical", "query": "could not extend file No space left on device pg_wal pg_replication_slots inactive", "expected_doc_ids": ["rb-disk-wal-full"]}
+{"id": "hard-47", "category": "exact_technical", "query": "EXPLAIN ANALYZE Sort Method external merge Disk temp_bytes work_mem exceeded", "expected_doc_ids": ["rb-db-temp-spill"]}
+{"id": "hard-48", "category": "exact_technical", "query": "Kubernetes Pod /etc/resolv.conf ndots:5 conntrack UDP 5000ms intermittent DNS timeout", "expected_doc_ids": ["rb-net-dns-ndots"]}
+{"id": "hard-49", "category": "exact_technical", "query": "Nginx keepalive_timeout upstream prematurely closed connection 502 Bad Gateway Tomcat", "expected_doc_ids": ["rb-net-nginx-502"]}
+{"id": "hard-50", "category": "exact_technical", "query": "Spring Async CompletableFuture missing MDC X-Trace-Id TaskDecorator propagation", "expected_doc_ids": ["rb-obs-otel-trace-broken"]}

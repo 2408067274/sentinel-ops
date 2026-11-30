@@ -31,13 +31,14 @@ export default function BenchmarksTab() {
     load();
   }, []);
 
+  const hardReport = reports['phase5-retrieval-hard-bge.json'];
   const bgeReport = reports['phase5-retrieval-bge.json'];
   const offlineReport = reports['phase2-retrieval-eval.json'];
   const agentReport = reports['phase5-agent-eval.json'];
   const comparisonReport = reports['phase5-model-comparison.json'] ?? reports['phase5-vllm-vs-deepseek.json'];
 
   const tabs: Array<{ id: BenchmarkSection; label: string; ready: boolean; icon: typeof SearchCheck }> = [
-    { id: 'retrieval', label: 'RAG 检索评测 (BGE-M3 vs 离线)', ready: Boolean(bgeReport || offlineReport), icon: SearchCheck },
+    { id: 'retrieval', label: 'RAG 检索评测 (BGE-M3 / 困难集)', ready: Boolean(hardReport || bgeReport || offlineReport), icon: SearchCheck },
     { id: 'agent', label: 'Agent 8 场景 E2E 评测', ready: Boolean(agentReport), icon: Bot },
     { id: 'models', label: '多模型横向对比', ready: Boolean(comparisonReport), icon: GitCompare },
   ];
@@ -100,7 +101,9 @@ export default function BenchmarksTab() {
         </div>
       )}
 
-      {section === 'retrieval' && <RetrievalBenchmarkPanel bgeReport={bgeReport} offlineReport={offlineReport} />}
+      {section === 'retrieval' && (
+        <RetrievalBenchmarkPanel hardReport={hardReport} bgeReport={bgeReport} offlineReport={offlineReport} />
+      )}
       {section === 'agent' && <AgentEvalPanel report={agentReport} />}
       {section === 'models' && <ModelComparisonPanel report={comparisonReport} />}
     </div>

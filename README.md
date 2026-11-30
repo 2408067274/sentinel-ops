@@ -45,7 +45,7 @@ Production-style AIOps multi-agent root-cause analysis and controlled remediatio
 ### Obsidian Precision War Room & Post-Check Verification
 ![SentinelOps War Room](docs/assets/warroom.png)
 
-### Runbook Hybrid RAG Evaluation (`BAAI/bge-m3` + `bge-reranker-v2-m3` vs Offline Baseline)
+### Runbook Hybrid RAG Hard-Negative Stress Evaluation (`90` Docs / `50` Hard Queries)
 ![RAG Benchmarks](docs/assets/benchmarks-rag.png)
 
 ### 8-Scenario Live Agent E2E Evaluation (`100.0%` RCA · Grounding · Guardrail · Recovery)
@@ -128,15 +128,19 @@ With `AutoTriageWatcher` enabled (default `ON`, 5s polling, 90s cooldown), injec
 
 All evaluation artifacts under `verification/` are rendered interactively in the War Room **Benchmarks** tab (`GET /benchmarks/summary`):
 
-### 1. Runbook Hybrid RAG (`BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3` on RTX 4060 CUDA vs Offline Baseline)
-Evaluated over the 20-query Golden Dataset (`agent-service/evaluations/runbook-retrieval-golden.jsonl`) against live PostgreSQL `pgvector` HNSW (18 audited SRE runbooks):
+### 1. Runbook Hybrid RAG (`BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3` on RTX 4060 CUDA)
 
-| Mode | Offline (`phase2-retrieval-eval.json`) R@1 / nDCG@5 / P50 | GPU BGE-M3 + Reranker (`phase5-retrieval-bge.json`) R@1 / nDCG@5 / P50 |
-| --- | --- | --- |
-| `bm25` | `1.0000` / `1.0000` / `0.073 ms` | `1.0000` / `1.0000` / `0.082 ms` |
-| `pgvector_dense` | `0.9500` / `0.9815` / `14.391 ms` | **`1.0000` / `1.0000` / `679.779 ms`** |
-| `hybrid_rrf` | `1.0000` / `1.0000` / `12.179 ms` | **`1.0000` / `1.0000` / `672.813 ms`** |
-| `hybrid_rerank` | `0.9500` / `0.9815` / `13.713 ms` | **`1.0000` / `1.0000` / `1406.508 ms`** |
+- **Standard Golden Set** (`20` queries / `18` core runbooks): GPU BGE-M3 + Reranker fixes the offline baseline's 2 Top-1 misses (`0.9500 → 1.0000` Recall@1 across `pgvector_dense`, `hybrid_rrf`, and `hybrid_rerank`).
+- **Hard-Negative Stress Set** (`phase5-retrieval-hard-bge.json`, `50` hard queries / `90` runbooks with cross-service lookalikes, confusable failure twins & noisy SOPs):
+
+| Mode | R@1 | R@3 | R@5 | MRR@5 | nDCG@5 | P50 (ms) | Colloquial R@1 | Cross-Lingual R@1 | Disambig R@1 | Exact R@1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `bm25` | `0.7000` | `0.8800` | `0.9200` | `0.7957` | `0.8273` | `0.388` | `62.5%` | `66.7%` | `71.4%` | `87.5%` |
+| `pgvector_dense` (`bge-m3`) | `0.6600` | `0.9200` | `0.9600` | `0.7867` | `0.8308` | `701.999` | `50.0%` | `83.3%` | `64.3%` | `75.0%` |
+| `hybrid_rrf` | `0.8000` | `0.9400` | `1.0000` | `0.8750` | `0.9063` | `803.574` | `75.0%` | `91.7%` | `71.4%` | `87.5%` |
+| **`hybrid_rerank` (`bge-reranker-v2-m3`)** | **`0.8600`** | **`1.0000`** | **`1.0000`** | **`0.9233`** | **`0.9431`** | `1767.040` | `75.0%` | `91.7%` | **`85.7%`** | **`100.0%`** |
+
+Key takeaway: On the 90-doc stress corpus, combining BM25 + BGE-M3 dense via RRF lifts R@1 from `0.7000`/`0.6600` to `0.8000` (`R@5 = 1.0000`), and adding the `bge-reranker-v2-m3` cross-encoder further boosts R@1 to `0.8600` (`R@3 = 1.0000`, `+14.3 pp` on negation/disambiguation queries).
 
 ### 2. Live 8-Scenario Multi-Agent E2E (`phase5-agent-eval.json`, `deepseek-flash`)
 Evaluated across `F12`, `F11`, `F09`, `F04`, `F01`, `F08`, `F07`, and `F02` against live Docker infrastructure + HITL approval + Post-Check:
@@ -150,12 +154,20 @@ Evaluated across `F12`, `F11`, `F09`, `F04`, `F01`, `F08`, `F07`, and `F02` agai
 
 ### Reproduce Phase 5 Benchmarks
 ```powershell
-# 1. Start local RTX 4060 BGE-M3 + Reranker server (in GPU conda env) and evaluate retrieval
+# 1. Start local RTX 4060 BGE-M3 + Reranker server (in GPU conda env) and evaluate Standard + Hard-Negative retrieval
 python agent-service\scripts\bge_model_server.py --port 38100
 .\agent-service\.venv\Scripts\python.exe agent-service\scripts\evaluate_runbook_retrieval.py `
   --embedding-base-url http://127.0.0.1:38100/v1 --embedding-model BAAI/bge-m3 `
   --reranker-url http://127.0.0.1:38100/v1/rerank --reranker-model BAAI/bge-reranker-v2-m3 `
   --force-reindex --output verification\phase5-retrieval-bge.json
+
+.\agent-service\.venv\Scripts\python.exe agent-service\scripts\evaluate_runbook_retrieval.py `
+  --corpus agent-service\evaluations\runbook-hard-corpus.json `
+  --dataset agent-service\evaluations\runbook-hard-eval.jsonl `
+  --pg-table runbook_hard_chunks --candidate-pool 20 `
+  --embedding-base-url http://127.0.0.1:38100/v1 --embedding-model BAAI/bge-m3 `
+  --reranker-url http://127.0.0.1:38100/v1/rerank --reranker-model BAAI/bge-reranker-v2-m3 `
+  --force-reindex --output verification\phase5-retrieval-hard-bge.json
 
 # 2. Run 8-scenario live Agent E2E benchmark
 .\agent-service\.venv\Scripts\python.exe agent-service\scripts\evaluate_agent_e2e.py --output verification\phase5-agent-eval.json

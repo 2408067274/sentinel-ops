@@ -478,6 +478,7 @@ def create_app(
         for name in (
             "phase2-retrieval-eval.json",
             "phase5-retrieval-bge.json",
+            "phase5-retrieval-hard-bge.json",
             "phase5-agent-eval.json",
             "phase5-model-comparison.json",
             "phase5-vllm-vs-deepseek.json",
