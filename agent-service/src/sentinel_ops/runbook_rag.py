@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import re
+import threading
 from collections import Counter
 from importlib.resources import files
 from pathlib import Path
@@ -22,6 +23,7 @@ RetrievalMode = Literal["bm25", "pgvector_dense", "hybrid_rrf", "hybrid_rerank"]
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-/+#]*")
 _CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _PG_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+_DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9\-_]{2,119}$")
 
 # Domain-specific anchor map used ONLY by the offline projection baseline so zero-GPU
 # unit tests remain deterministic and self-contained. Real BGE-M3 uses OpenAICompatibleEmbedder.
@@ -348,16 +350,18 @@ class PgVectorRunbookStore:
     ):
         if not _PG_IDENT_RE.match(table_name):
             raise ValueError(f"Invalid PostgreSQL table_name: {table_name!r}")
-        self.documents = documents
-        self._by_id = {doc.doc_id: doc for doc in documents}
-        self._idx_by_id = {doc.doc_id: idx for idx, doc in enumerate(documents)}
+        self.documents = list(documents)
+        self._builtin_ids: frozenset[str] = frozenset(doc.doc_id for doc in self.documents)
+        self._by_id = {doc.doc_id: doc for doc in self.documents}
+        self._idx_by_id = {doc.doc_id: idx for idx, doc in enumerate(self.documents)}
         self.postgres_dsn = postgres_dsn
         self.pg_pool = pg_pool
         self.embedder: DenseEmbedder = embedder or OfflineProjectionEmbedder()
         self.reranker: Reranker = reranker or OfflineCrossFeatureReranker()
-        self.bm25 = BM25Index(documents)
+        self.bm25 = BM25Index(self.documents)
         self.rrf_k = rrf_k
         self.table_name = table_name
+        self._lock = threading.RLock()
         self._memory_vectors: list[list[float]] | None = None
         self._pg_indexed = False
 
@@ -418,13 +422,43 @@ class PgVectorRunbookStore:
                     """
                 )
 
+    def sync_persisted_documents(self) -> int:
+        """Load any non-built-in persisted runbooks (e.g. postmortems) from PostgreSQL into memory/BM25."""
+        if not self._has_pg:
+            return 0
+        tbl = self.table_name
+        with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT doc_id, payload_json FROM {tbl} ORDER BY updated_at ASC")
+                rows = cur.fetchall()
+
+        added = 0
+        with self._lock:
+            for doc_id, payload in rows:
+                if doc_id in self._by_id:
+                    continue
+                try:
+                    raw_obj = json.loads(payload) if isinstance(payload, str) else payload
+                    doc = RunbookDocument.model_validate(raw_obj)
+                except Exception:
+                    continue
+                self.documents.append(doc)
+                self._by_id[doc.doc_id] = doc
+                self._idx_by_id[doc.doc_id] = len(self.documents) - 1
+                added += 1
+            if added > 0:
+                self.bm25 = BM25Index(self.documents)
+        return added
+
     def index_corpus(self, force: bool = False) -> int:
         if not self._has_pg:
-            self._memory_vectors = self.embedder.embed_texts([d.searchable_text() for d in self.documents])
-            return len(self.documents)
+            with self._lock:
+                self._memory_vectors = self.embedder.embed_texts([d.searchable_text() for d in self.documents])
+                return len(self.documents)
 
         tbl = self.table_name
         self.ensure_schema()
+        self.sync_persisted_documents()
         if not force:
             with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
                 with conn.cursor() as cur:
@@ -437,10 +471,12 @@ class PgVectorRunbookStore:
                         self._pg_indexed = True
                         return len(self.documents)
 
-        vectors = self.embedder.embed_texts([d.searchable_text() for d in self.documents])
+        with self._lock:
+            docs_snapshot = list(self.documents)
+        vectors = self.embedder.embed_texts([d.searchable_text() for d in docs_snapshot])
         with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
             with conn.cursor() as cur:
-                for doc, vec in zip(self.documents, vectors):
+                for doc, vec in zip(docs_snapshot, vectors):
                     cur.execute(
                         f"""
                         INSERT INTO {tbl} (doc_id, category, title, payload_json, embedding_model, embedding, updated_at)
@@ -463,7 +499,110 @@ class PgVectorRunbookStore:
                         ),
                     )
         self._pg_indexed = True
-        return len(self.documents)
+        return len(docs_snapshot)
+
+    def upsert_document(self, doc: RunbookDocument) -> dict[str, object]:
+        """Hot-upsert a reviewed RunbookDocument into PG pgvector, in-memory store, and BM25 index."""
+        if not _DOC_ID_RE.match(doc.doc_id):
+            raise ValueError(f"Invalid doc_id: {doc.doc_id!r}")
+
+        vec = self.embedder.embed_texts([doc.searchable_text()])[0]
+        if self._has_pg:
+            self.ensure_schema()
+            tbl = self.table_name
+            with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        INSERT INTO {tbl} (doc_id, category, title, payload_json, embedding_model, embedding, updated_at)
+                        VALUES (%s, %s, %s, %s::jsonb, %s, %s, NOW())
+                        ON CONFLICT (doc_id) DO UPDATE SET
+                            category = EXCLUDED.category,
+                            title = EXCLUDED.title,
+                            payload_json = EXCLUDED.payload_json,
+                            embedding_model = EXCLUDED.embedding_model,
+                            embedding = EXCLUDED.embedding,
+                            updated_at = NOW()
+                        """,
+                        (
+                            doc.doc_id,
+                            doc.category,
+                            doc.title,
+                            doc.model_dump_json(),
+                            self.embedder.backend_name,
+                            vec,
+                        ),
+                    )
+            self._pg_indexed = True
+
+        with self._lock:
+            existed = doc.doc_id in self._idx_by_id
+            if existed:
+                idx = self._idx_by_id[doc.doc_id]
+                self.documents[idx] = doc
+                if self._memory_vectors is not None and idx < len(self._memory_vectors):
+                    self._memory_vectors[idx] = vec
+            else:
+                idx = len(self.documents)
+                self.documents.append(doc)
+                self._idx_by_id[doc.doc_id] = idx
+                if self._memory_vectors is not None:
+                    self._memory_vectors.append(vec)
+            self._by_id[doc.doc_id] = doc
+            self.bm25 = BM25Index(self.documents)
+            corpus_size = len(self.documents)
+
+        return {
+            "doc_id": doc.doc_id,
+            "updated": existed,
+            "corpus_size": corpus_size,
+            "vector_store": "pgvector" if self._has_pg else "memory",
+            "embedding_backend": self.embedder.backend_name,
+        }
+
+    def delete_document(self, doc_id: str) -> str:
+        """Delete a non-built-in runbook document from PG and in-memory indexes."""
+        if doc_id in self._builtin_ids:
+            return "builtin_protected"
+
+        with self._lock:
+            if doc_id not in self._idx_by_id:
+                return "not_found"
+
+        if self._has_pg:
+            self.ensure_schema()
+            tbl = self.table_name
+            with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f"DELETE FROM {tbl} WHERE doc_id = %s", (doc_id,))
+
+        with self._lock:
+            idx = self._idx_by_id.get(doc_id)
+            if idx is None:
+                return "not_found"
+            del self.documents[idx]
+            if self._memory_vectors is not None and idx < len(self._memory_vectors):
+                del self._memory_vectors[idx]
+            self._by_id = {d.doc_id: d for d in self.documents}
+            self._idx_by_id = {d.doc_id: i for i, d in enumerate(self.documents)}
+            self.bm25 = BM25Index(self.documents)
+        return "deleted"
+
+    def list_documents(self) -> list[dict[str, object]]:
+        """List all indexed runbooks annotated with built-in vs postmortem origin."""
+        with self._lock:
+            return [
+                {
+                    "doc_id": doc.doc_id,
+                    "category": doc.category,
+                    "title": doc.title,
+                    "reviewed_by": doc.reviewed_by,
+                    "version": doc.version,
+                    "safe_actions": list(doc.safe_actions),
+                    "source": "builtin" if doc.doc_id in self._builtin_ids else "postmortem",
+                }
+                for doc in self.documents
+            ]
 
     def _dense_search_pgvector(self, query: str, limit: int, category: str | None = None) -> list[tuple[int, float]]:
         if not self._pg_indexed:
@@ -516,10 +655,12 @@ class PgVectorRunbookStore:
         return scored
 
     def get_document(self, doc_id: str) -> RunbookDocument | None:
-        return self._by_id.get(doc_id)
+        with self._lock:
+            return self._by_id.get(doc_id)
 
     def list_categories(self) -> list[dict]:
-        counts: Counter[str] = Counter(doc.category for doc in self.documents)
+        with self._lock:
+            counts: Counter[str] = Counter(doc.category for doc in self.documents)
         return [{"category": cat, "document_count": count} for cat, count in sorted(counts.items())]
 
     def search(
@@ -531,80 +672,81 @@ class PgVectorRunbookStore:
         category: str | None = None,
         candidate_pool: int = 12,
     ) -> RunbookSearchResponse:
-        top_k = max(1, min(top_k, 10))
-        allowed = (
-            {idx for idx, doc in enumerate(self.documents) if doc.category == category}
-            if category
-            else None
-        )
-        bm25_ranked = (
-            self.bm25.search(query, allowed_indices=allowed)
-            if mode in ("bm25", "hybrid_rrf", "hybrid_rerank")
-            else []
-        )
-        dense_ranked: list[tuple[int, float]] = []
-        if mode in ("pgvector_dense", "hybrid_rrf", "hybrid_rerank"):
-            if self._has_pg:
-                dense_ranked = self._dense_search_pgvector(query, max(candidate_pool, top_k), category=category)
-            else:
-                dense_ranked = self._dense_search_memory(query, allowed_indices=allowed)
-
-        bm25_ranks = {idx: rank for rank, (idx, _) in enumerate(bm25_ranked, start=1)}
-        dense_ranks = {idx: rank for rank, (idx, _) in enumerate(dense_ranked, start=1)}
-
-        rrf_map: dict[int, float] = {}
-        rerank_map: dict[str, float] = {}
-
-        if mode == "bm25":
-            ordered = bm25_ranked[:top_k]
-        elif mode == "pgvector_dense":
-            ordered = dense_ranked[:top_k]
-        else:
-            fused = rrf_fuse(
-                [[idx for idx, _ in bm25_ranked[:candidate_pool]], [idx for idx, _ in dense_ranked[:candidate_pool]]],
-                k=self.rrf_k,
+        with self._lock:
+            top_k = max(1, min(top_k, 10))
+            allowed = (
+                {idx for idx, doc in enumerate(self.documents) if doc.category == category}
+                if category
+                else None
             )
-            rrf_map = dict(fused)
-            if mode == "hybrid_rrf":
-                ordered = fused[:top_k]
-            else:
-                pool_docs = [self.documents[idx] for idx, _ in fused[:candidate_pool]]
-                reranked = self.reranker.rerank(query, pool_docs)
-                rerank_map = dict(reranked)
-                blended: list[tuple[int, float]] = []
-                for doc_id, r_score in reranked:
-                    idx = self._idx_by_id[doc_id]
-                    blended.append((idx, r_score + 0.35 * rrf_map.get(idx, 0.0)))
-                blended.sort(key=lambda item: (-item[1], item[0]))
-                ordered = blended[:top_k]
+            bm25_ranked = (
+                self.bm25.search(query, allowed_indices=allowed)
+                if mode in ("bm25", "hybrid_rrf", "hybrid_rerank")
+                else []
+            )
+            dense_ranked: list[tuple[int, float]] = []
+            if mode in ("pgvector_dense", "hybrid_rrf", "hybrid_rerank"):
+                if self._has_pg:
+                    dense_ranked = self._dense_search_pgvector(query, max(candidate_pool, top_k), category=category)
+                else:
+                    dense_ranked = self._dense_search_memory(query, allowed_indices=allowed)
 
-        hits: list[RunbookHit] = []
-        for idx, score in ordered:
-            doc = self.documents[idx]
-            hits.append(
-                RunbookHit(
-                    doc_id=doc.doc_id,
-                    category=doc.category,
-                    title=doc.title,
-                    score=round(score, 6),
-                    retrieval_mode=mode,
-                    bm25_rank=bm25_ranks.get(idx),
-                    dense_rank=dense_ranks.get(idx),
-                    rrf_score=round(rrf_map[idx], 6) if idx in rrf_map else None,
-                    rerank_score=round(rerank_map[doc.doc_id], 6) if doc.doc_id in rerank_map else None,
-                    symptoms=doc.symptoms,
-                    root_cause_signals=doc.root_cause_signals,
-                    remediation_steps=doc.remediation_steps,
-                    safe_actions=doc.safe_actions,
-                    reviewed_by=doc.reviewed_by,
-                    version=doc.version,
+            bm25_ranks = {idx: rank for rank, (idx, _) in enumerate(bm25_ranked, start=1)}
+            dense_ranks = {idx: rank for rank, (idx, _) in enumerate(dense_ranked, start=1)}
+
+            rrf_map: dict[int, float] = {}
+            rerank_map: dict[str, float] = {}
+
+            if mode == "bm25":
+                ordered = bm25_ranked[:top_k]
+            elif mode == "pgvector_dense":
+                ordered = dense_ranked[:top_k]
+            else:
+                fused = rrf_fuse(
+                    [[idx for idx, _ in bm25_ranked[:candidate_pool]], [idx for idx, _ in dense_ranked[:candidate_pool]]],
+                    k=self.rrf_k,
                 )
+                rrf_map = dict(fused)
+                if mode == "hybrid_rrf":
+                    ordered = fused[:top_k]
+                else:
+                    pool_docs = [self.documents[idx] for idx, _ in fused[:candidate_pool]]
+                    reranked = self.reranker.rerank(query, pool_docs)
+                    rerank_map = dict(reranked)
+                    blended: list[tuple[int, float]] = []
+                    for doc_id, r_score in reranked:
+                        idx = self._idx_by_id[doc_id]
+                        blended.append((idx, r_score + 0.35 * rrf_map.get(idx, 0.0)))
+                    blended.sort(key=lambda item: (-item[1], item[0]))
+                    ordered = blended[:top_k]
+
+            hits: list[RunbookHit] = []
+            for idx, score in ordered:
+                doc = self.documents[idx]
+                hits.append(
+                    RunbookHit(
+                        doc_id=doc.doc_id,
+                        category=doc.category,
+                        title=doc.title,
+                        score=round(score, 6),
+                        retrieval_mode=mode,
+                        bm25_rank=bm25_ranks.get(idx),
+                        dense_rank=dense_ranks.get(idx),
+                        rrf_score=round(rrf_map[idx], 6) if idx in rrf_map else None,
+                        rerank_score=round(rerank_map[doc.doc_id], 6) if doc.doc_id in rerank_map else None,
+                        symptoms=doc.symptoms,
+                        root_cause_signals=doc.root_cause_signals,
+                        remediation_steps=doc.remediation_steps,
+                        safe_actions=doc.safe_actions,
+                        reviewed_by=doc.reviewed_by,
+                        version=doc.version,
+                    )
+                )
+            return RunbookSearchResponse(
+                query=query,
+                mode=mode,
+                vector_store="pgvector" if self._has_pg else "memory",
+                embedding_backend=self.embedder.backend_name,
+                reranker_backend=self.reranker.backend_name,
+                hits=hits,
             )
-        return RunbookSearchResponse(
-            query=query,
-            mode=mode,
-            vector_store="pgvector" if self._has_pg else "memory",
-            embedding_backend=self.embedder.backend_name,
-            reranker_backend=self.reranker.backend_name,
-            hits=hits,
-        )

@@ -81,4 +81,5 @@ def build_runbook_rag_mcp(store: PgVectorRunbookStore) -> MCPServer:
         return doc.model_dump_json() if doc else None
 
     server.register_resources(resources, read_resource)
+    server.runbook_store = store  # type: ignore[attr-defined]
     return server

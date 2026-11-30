@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   approveIncident,
+  draftIncidentPostmortem,
   enqueueIncident,
   fetchAutoTriageStatus,
   fetchLiveTelemetry,
@@ -17,12 +18,14 @@ import type {
   IncidentDetail,
   IncidentSummaryRow,
   LiveTelemetry,
+  PostmortemDraft,
   SSEEventItem,
   TelemetryPoint,
 } from '../types';
 import EvidenceDrawer from './EvidenceDrawer';
 import ChaosControlRail from './warroom/ChaosControlRail';
 import InvestigationStage from './warroom/InvestigationStage';
+import PostmortemModal from './warroom/PostmortemModal';
 import TelemetryBento from './warroom/TelemetryBento';
 import WorkflowStepperBanner from './warroom/WorkflowStepperBanner';
 import { type FlowStep, PRESET_INCIDENTS } from './warroom/constants';
@@ -47,6 +50,8 @@ export default function WarRoomTab() {
   const [autoTriage, setAutoTriage] = useState<AutoTriageStatus | null>(null);
   const [autoNotice, setAutoNotice] = useState<string | null>(null);
   const [showManualForm, setShowManualForm] = useState(false);
+  const [postmortemDraft, setPostmortemDraft] = useState<PostmortemDraft | null>(null);
+  const [draftingPostmortem, setDraftingPostmortem] = useState(false);
 
   const streamAbortRef = useRef<AbortController | null>(null);
   const lastSeqRef = useRef<number>(0);
@@ -278,6 +283,20 @@ export default function WarRoomTab() {
     }
   };
 
+  const handleDraftPostmortem = async () => {
+    if (!activeId) return;
+    setErrMsg(null);
+    setDraftingPostmortem(true);
+    try {
+      const draft = await draftIncidentPostmortem(activeId, true);
+      setPostmortemDraft(draft);
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : '生成复盘 Runbook 草案失败');
+    } finally {
+      setDraftingPostmortem(false);
+    }
+  };
+
   const evidenceById = new Map<string, EvidenceRecord>();
   for (const item of detail?.evidence_items || []) {
     evidenceById.set(item.evidence_id, item);
@@ -370,10 +389,19 @@ export default function WarRoomTab() {
           onChangeHumanChecked={setHumanChecked}
           onApproval={handleApproval}
           onSelectEvidence={setSelectedEvidence}
+          onDraftPostmortem={handleDraftPostmortem}
+          draftingPostmortem={draftingPostmortem}
         />
       </div>
 
       <EvidenceDrawer evidence={selectedEvidence} onClose={() => setSelectedEvidence(null)} />
+      <PostmortemModal
+        draft={postmortemDraft}
+        onClose={() => setPostmortemDraft(null)}
+        onPublished={(res) => {
+          setAutoNotice(`复盘 Runbook (${res.doc_id}) 已审核写入 RAG 知识库，当前总语料 ${res.corpus_size} 篇`);
+        }}
+      />
     </div>
   );
 }

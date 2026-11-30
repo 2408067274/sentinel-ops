@@ -1,4 +1,4 @@
-import { AlertTriangle, Bot, CheckCircle2, Cpu, ShieldAlert, ShieldCheck, Sparkles, XCircle } from 'lucide-react';
+import { AlertTriangle, BookPlus, Bot, CheckCircle2, Cpu, ShieldAlert, ShieldCheck, Sparkles, XCircle } from 'lucide-react';
 import type { EvidenceRecord, IncidentDetail, SSEEventItem } from '../../types';
 import ExecutionTimeline from './ExecutionTimeline';
 import { INVESTIGATOR_LABELS, statusBadgeClass, statusLabel } from './constants';
@@ -20,6 +20,8 @@ interface InvestigationStageProps {
   onChangeHumanChecked: (checked: boolean) => void;
   onApproval: (approved: boolean) => void;
   onSelectEvidence: (record: EvidenceRecord) => void;
+  onDraftPostmortem?: () => void;
+  draftingPostmortem?: boolean;
 }
 
 export default function InvestigationStage({
@@ -39,6 +41,8 @@ export default function InvestigationStage({
   onChangeHumanChecked,
   onApproval,
   onSelectEvidence,
+  onDraftPostmortem,
+  draftingPostmortem,
 }: InvestigationStageProps) {
   return (
     <div className="space-y-5 xl:col-span-8">
@@ -224,7 +228,17 @@ export default function InvestigationStage({
               <h2 className="text-sm font-semibold text-zinc-100">Root Cause Judge 裁决与证据链</h2>
             </div>
             {detail && (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {detail.verdict && onDraftPostmortem && (
+                  <button
+                    onClick={onDraftPostmortem}
+                    disabled={Boolean(draftingPostmortem)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-60"
+                  >
+                    <BookPlus className="h-3.5 w-3.5" />
+                    {draftingPostmortem ? '起草中...' : '沉淀复盘 Runbook'}
+                  </button>
+                )}
                 <span className="font-mono text-[11px] text-zinc-500">{detail.incident_id}</span>
                 <span className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass(detail.status)}`}>
                   {statusLabel(detail.status)}

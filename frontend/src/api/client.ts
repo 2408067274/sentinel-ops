@@ -5,6 +5,9 @@ import type {
   IncidentSummaryRow,
   KnowledgeSearchResponse,
   LiveTelemetry,
+  PostmortemDraft,
+  PublishRunbookResponse,
+  RunbookListResponse,
   SSEEventItem,
 } from '../types';
 
@@ -91,6 +94,43 @@ export function searchKnowledge(payload: {
 
 export function fetchBenchmarks(): Promise<{ verification_dir: string; reports: BenchmarksReportsMap }> {
   return apiFetch('/benchmarks/summary');
+}
+
+export function listKnowledgeRunbooks(): Promise<RunbookListResponse> {
+  return apiFetch('/knowledge/runbooks');
+}
+
+export function draftIncidentPostmortem(incidentId: string, useLlm = true): Promise<PostmortemDraft> {
+  return apiFetch(`/incidents/${encodeURIComponent(incidentId)}/postmortem/draft`, {
+    method: 'POST',
+    body: JSON.stringify({ use_llm: useLlm }),
+  });
+}
+
+export function publishKnowledgeRunbook(payload: {
+  doc_id: string;
+  category: string;
+  title: string;
+  symptoms: string[];
+  root_cause_signals: string[];
+  remediation_steps: string[];
+  safe_actions: string[];
+  content: string;
+  keywords: string[];
+  reviewed_by: string;
+  version: string;
+  source_incident_id?: string | null;
+}): Promise<PublishRunbookResponse> {
+  return apiFetch('/knowledge/runbooks', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteKnowledgeRunbook(docId: string): Promise<{ deleted: boolean; doc_id: string; corpus_size: number }> {
+  return apiFetch(`/knowledge/runbooks/${encodeURIComponent(docId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export function fetchAutoTriageStatus(): Promise<AutoTriageStatus> {

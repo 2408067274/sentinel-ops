@@ -165,6 +165,7 @@ sentinel-ops/
 │   │       ├── graph.py            # 6 角色 LangGraph 状态图 + 防幻觉/PID 护栏 + HITL 节点
 │   │       ├── runtime.py          # 启动工单、检查点状态转换、Command(resume) 恢复审批
 │   │       ├── events.py           # 限流器、Redis Stream 事件存储、异步 SSE 唤醒、多 Worker 调度器
+│   │       ├── postmortem.py       # Postmortem -> Runbook RAG 复盘草案合成与白名单校验
 │   │       └── watcher.py          # AutoTriageWatcher 5s 自动巡检 & Alertmanager Webhook 解析
 │   ├── scripts/
 │   │   ├── bge_model_server.py            # 可选本地 GPU BGE-M3 + BGE-Reranker 服务 (:38100)
@@ -175,7 +176,7 @@ sentinel-ops/
 │   │   ├── runbook-retrieval-golden.jsonl # 20 条基础黄金评测集
 │   │   ├── runbook-hard-corpus.json       # 90 篇困难混淆语料（跨服务镜像/同层近似故障/SOP噪声）
 │   │   └── runbook-hard-eval.jsonl        # 50 条困难压测集（口语转述/跨语言/排他辨析/精确报错）
-│   └── tests/                             # 23 个自动化测试（含 Mock LLM 驱动真实 MCP 的全链路验证）
+│   └── tests/                             # 25 个自动化测试（含 Mock LLM 驱动真实 MCP 与飞轮全链路验证）
 │
 ├── frontend/                              # 【React 18 + TypeScript + Tailwind v4】排障作战室 UI
 │   ├── vite.config.ts                     # 开发服务器 (:35173) + /api 代理自动从 .env 注入 X-Internal-Token
@@ -196,7 +197,8 @@ sentinel-ops/
 │               ├── WorkflowStepperBanner.tsx  # 4 步进度条 + 自动巡检开关 + 一键演练
 │               ├── TelemetryBento.tsx         # 4 个 SLI 卡片 + P99/5xx 双轴趋势图
 │               ├── ChaosControlRail.tsx       # 7 类故障注入按钮 + 手动表单 + 工单列表
-│               ├── InvestigationStage.tsx     # AI 摘要、根因裁决、HITL 审批表单、复检报告
+│               ├── InvestigationStage.tsx     # AI 摘要、根因裁决、HITL 审批表单、复检报告、复盘入口
+│               ├── PostmortemModal.tsx        # 复盘 Runbook 人工审校与热写入 pgvector 弹窗
 │               ├── ExecutionTimeline.tsx      # 实时 SSE 事件时间线
 │               └── constants.ts               # 故障按钮定义、状态颜色与中文标签映射
 │
@@ -379,7 +381,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\sentinel-dev.ps1 -
 ### 7.2 不花 API 钱跑通全套测试
 
 ```powershell
-# 后端 23 个自动化测试（用 ScriptedAIOpsProvider 模拟 LLM，驱动真实数据库/Redis/MCP）
+# 后端 25 个自动化测试（用 ScriptedAIOpsProvider 模拟 LLM，驱动真实数据库/Redis/MCP/知识飞轮）
 .\agent-service\.venv\Scripts\python.exe -m pytest agent-service\tests -v
 
 # 前端 TypeScript 类型检查与打包验证

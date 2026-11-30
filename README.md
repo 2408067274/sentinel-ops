@@ -36,9 +36,16 @@ Production-style AIOps multi-agent root-cause analysis and controlled remediatio
   ┌───────────────────────────────┴─────────────────────────────────────┐
   │ React + TypeScript War Room (:35173)                                │
   │  · Zero-Touch Auto-Triage & Chaos Lab · Live Dual-Axis Telemetry    │
-  │  · Evidence JSON Slide-Over Drawer    · Runbook RAG & Benchmarks    │
+  │  · Evidence JSON Slide-Over Drawer    · Postmortem -> RAG Flywheel  │
   └─────────────────────────────────────────────────────────────────────┘
 ```
+
+## Postmortem → Runbook RAG Knowledge Flywheel
+
+Resolved incidents can be distilled into reusable audited SRE Runbooks without automatic unreviewed writes:
+1. **Draft (`POST /incidents/{id}/postmortem/draft`)**: Synthesizes a structured Runbook (`symptoms`, `root_cause_signals`, `remediation_steps`, whitelisted `safe_actions`) strictly grounded in the incident's verdict, evidence items, and post-check (`LLM` with deterministic evidence fallback).
+2. **Human Review & Hot-Upsert (`POST /knowledge/runbooks`)**: SREs inspect/edit the draft in War Room (`PostmortemModal`), check human sign-off, and hot-upsert into both PostgreSQL `pgvector` (`runbook_chunks`) and the live `BM25Index`, recording an entry in `incident_audit_logs`.
+3. **Verify & Manage (`GET /knowledge/runbooks`, `DELETE /knowledge/runbooks/{id}`)**: The Runbook RAG Lab immediately searches newly published postmortems, while built-in audited runbooks (`runbooks.json`) remain delete-protected.
 
 ## UI Showcase
 
@@ -179,7 +186,7 @@ python agent-service\scripts\bge_model_server.py --port 38100
 ## Verification Commands
 
 ```powershell
-# Backend test suite (stop dev server on :38000 first to avoid Redis Stream group contention)
+# Backend test suite (25 tests; stop dev server on :38000 first to avoid Redis Stream group contention)
 .\agent-service\.venv\Scripts\python.exe -m pytest agent-service\tests -v
 
 # Frontend TypeScript check & production build

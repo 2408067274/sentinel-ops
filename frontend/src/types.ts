@@ -312,3 +312,46 @@ export interface AutoTriageStatus {
   last_signals: string[];
   suppressed_reason?: string | null;
 }
+
+export interface PostmortemDraft {
+  doc_id: string;
+  category: string;
+  title: string;
+  symptoms: string[];
+  root_cause_signals: string[];
+  remediation_steps: string[];
+  safe_actions: string[];
+  content: string;
+  keywords: string[];
+  reviewed_by: string;
+  version: string;
+  source_incident_id: string;
+  cited_evidence_ids: string[];
+  draft_mode: string;
+}
+
+export interface RunbookListItem {
+  doc_id: string;
+  category: string;
+  title: string;
+  reviewed_by: string;
+  version: string;
+  safe_actions: string[];
+  source: 'builtin' | 'postmortem';
+}
+
+export interface RunbookListResponse {
+  total: number;
+  builtin_count: number;
+  postmortem_count: number;
+  documents: RunbookListItem[];
+}
+
+export interface PublishRunbookResponse {
+  published: boolean;
+  doc_id: string;
+  updated: boolean;
+  corpus_size: number;
+  vector_store: string;
+  embedding_backend: string;
+}

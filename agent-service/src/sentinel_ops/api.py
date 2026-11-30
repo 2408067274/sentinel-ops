@@ -33,11 +33,12 @@ from .agent.graph import build_incident_graph
 from .agent.llm import LLMError, LLMGateway
 from .agent.mcp_bridge import MCPBridge
 from .agent.models import AgentGuardrailError, ApprovalDecision, IncidentInput
+from .agent.postmortem import ALLOWED_RUNBOOK_SAFE_ACTIONS, generate_postmortem_draft
 from .agent.runtime import IncidentConflictError, IncidentNotFoundError, IncidentRuntime
 from .agent.watcher import AutoTriageWatcher, build_alertmanager_incident
-from .db import create_pg_pool
+from .db import create_pg_pool, pg_connection
 from .mcp.cli import build_mcp_registry
-from .runbook_rag import RetrievalMode
+from .runbook_rag import RetrievalMode, RunbookDocument
 from .settings import Settings
 
 
@@ -64,6 +65,27 @@ class KnowledgeSearchBody(BaseModel):
 class AutoTriageToggleBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool
+
+
+class PostmortemDraftBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    use_llm: bool = True
+
+
+class PublishRunbookBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    doc_id: str = Field(min_length=3, max_length=120, pattern=r"^[a-z0-9][a-z0-9\-_]{2,119}$")
+    category: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=2, max_length=240)
+    symptoms: list[str] = Field(min_length=1, max_length=12)
+    root_cause_signals: list[str] = Field(min_length=1, max_length=12)
+    remediation_steps: list[str] = Field(min_length=1, max_length=12)
+    safe_actions: list[str] = Field(default_factory=list, max_length=3)
+    content: str = Field(min_length=10, max_length=4000)
+    keywords: list[str] = Field(default_factory=list, max_length=24)
+    reviewed_by: str = Field(min_length=1, max_length=64)
+    version: str = Field(default="1.0", min_length=1, max_length=24)
+    source_incident_id: str | None = Field(default=None, max_length=64)
 
 
 def _enqueue_incident_core(app_state: Any, inp: IncidentInput, request_id: str | None) -> dict[str, Any]:
@@ -170,6 +192,9 @@ def create_app(
                 pg_pool=pg_pool if enable_pgvector else None,
                 redis_client=redis_client,
             )
+            runbook_store = registry["runbook-rag-mcp"].runbook_store
+            if enable_pgvector:
+                runbook_store.index_corpus()
             bridge = MCPBridge(registry)
 
             event_store = IncidentEventStore(redis_client=redis_client)
@@ -217,9 +242,11 @@ def create_app(
             )
 
             app.state.settings = cfg
+            app.state.llm = llm
             app.state.pg_pool = pg_pool
             app.state.cp_pool = cp_pool
             app.state.mcp_registry = registry
+            app.state.runbook_store = runbook_store
             app.state.bridge = bridge
             app.state.incident_runtime = runtime
             app.state.event_store = event_store
@@ -470,6 +497,84 @@ def create_app(
         if not ok:
             raise HTTPException(status_code=500, detail=res)
         return {**res, "elapsed_ms": elapsed_ms}
+
+    @app.get("/knowledge/runbooks", dependencies=[Depends(authorize_internal)])
+    def list_knowledge_runbooks(request: Request):
+        docs = request.app.state.runbook_store.list_documents()
+        builtin_count = sum(1 for d in docs if d["source"] == "builtin")
+        return {
+            "total": len(docs),
+            "builtin_count": builtin_count,
+            "postmortem_count": len(docs) - builtin_count,
+            "documents": docs,
+        }
+
+    @app.post("/incidents/{incident_id}/postmortem/draft", dependencies=[Depends(authorize_internal)])
+    def draft_postmortem_runbook(
+        incident_id: str,
+        request: Request,
+        body: PostmortemDraftBody | None = None,
+    ):
+        snapshot = request.app.state.incident_runtime.get_incident(incident_id)
+        if snapshot is None:
+            raise IncidentNotFoundError(incident_id)
+        if not snapshot.get("verdict"):
+            raise IncidentConflictError("VERDICT_NOT_READY")
+        req_body = body or PostmortemDraftBody()
+        return generate_postmortem_draft(snapshot, request.app.state.llm, use_llm=req_body.use_llm).model_dump()
+
+    @app.post("/knowledge/runbooks", dependencies=[Depends(authorize_internal)])
+    def publish_knowledge_runbook(body: PublishRunbookBody, request: Request):
+        invalid_actions = [a for a in body.safe_actions if a not in ALLOWED_RUNBOOK_SAFE_ACTIONS]
+        if invalid_actions:
+            raise HTTPException(status_code=400, detail=f"UNSUPPORTED_SAFE_ACTIONS:{','.join(invalid_actions)}")
+        doc = RunbookDocument(
+            doc_id=body.doc_id,
+            category=body.category,
+            title=body.title,
+            symptoms=body.symptoms,
+            root_cause_signals=body.root_cause_signals,
+            remediation_steps=body.remediation_steps,
+            safe_actions=body.safe_actions,
+            content=body.content,
+            keywords=body.keywords,
+            reviewed_by=body.reviewed_by,
+            version=body.version,
+        )
+        meta = request.app.state.runbook_store.upsert_document(doc)
+        if request.app.state.pg_pool is not None:
+            try:
+                with pg_connection(cfg.postgres_dsn, request.app.state.pg_pool) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO incident_audit_logs (incident_id, action, actor, params_json, outcome)
+                            VALUES (%s, %s, %s, %s::jsonb, %s)
+                            """,
+                            (
+                                body.source_incident_id or body.doc_id,
+                                "publish_postmortem_runbook",
+                                body.reviewed_by,
+                                json.dumps({"doc_id": doc.doc_id, "category": doc.category}, ensure_ascii=False),
+                                "PUBLISHED",
+                            ),
+                        )
+            except Exception:
+                pass
+        return {"published": True, "document": doc.model_dump(), **meta}
+
+    @app.delete("/knowledge/runbooks/{doc_id}", dependencies=[Depends(authorize_internal)])
+    def delete_knowledge_runbook(doc_id: str, request: Request):
+        outcome = request.app.state.runbook_store.delete_document(doc_id)
+        if outcome == "builtin_protected":
+            raise HTTPException(status_code=400, detail="BUILTIN_RUNBOOK_PROTECTED")
+        if outcome == "not_found":
+            raise HTTPException(status_code=404, detail="RUNBOOK_NOT_FOUND")
+        return {
+            "deleted": True,
+            "doc_id": doc_id,
+            "corpus_size": len(request.app.state.runbook_store.documents),
+        }
 
     @app.get("/benchmarks/summary", dependencies=[Depends(authorize_internal)])
     def benchmarks_summary():

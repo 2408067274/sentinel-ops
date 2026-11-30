@@ -1,7 +1,7 @@
-import { useState } from 'react';
-import { BookOpen, Cpu, Database, Layers, Search, ShieldCheck, Sparkles, Timer } from 'lucide-react';
-import { searchKnowledge } from '../api/client';
-import type { KnowledgeSearchResponse } from '../types';
+import { useEffect, useState } from 'react';
+import { BookOpen, Cpu, Database, Layers, RefreshCw, Search, ShieldCheck, Sparkles, Timer, Trash2 } from 'lucide-react';
+import { deleteKnowledgeRunbook, listKnowledgeRunbooks, searchKnowledge } from '../api/client';
+import type { KnowledgeSearchResponse, RunbookListResponse } from '../types';
 
 const MODES: Array<{ value: string; label: string }> = [
   { value: 'hybrid_rerank', label: 'Hybrid + Rerank' },
@@ -36,6 +36,34 @@ export default function KnowledgeLabTab() {
   const [resp, setResp] = useState<KnowledgeSearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [corpusSummary, setCorpusSummary] = useState<RunbookListResponse | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const loadCorpus = async () => {
+    try {
+      const data = await listKnowledgeRunbooks();
+      setCorpusSummary(data);
+    } catch {
+      // ignore initial corpus metadata failure
+    }
+  };
+
+  useEffect(() => {
+    loadCorpus();
+  }, []);
+
+  const handleDeletePostmortem = async (docId: string) => {
+    setErr(null);
+    setDeletingId(docId);
+    try {
+      await deleteKnowledgeRunbook(docId);
+      await loadCorpus();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '删除 Runbook 失败');
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const handleSearch = async (overrideQuery?: string) => {
     const q = (overrideQuery ?? query).trim();
@@ -62,7 +90,21 @@ export default function KnowledgeLabTab() {
                 <BookOpen className="h-4 w-4" />
               </div>
               <div>
-                <h2 className="text-base font-semibold tracking-tight text-zinc-100">Runbook Hybrid RAG 实验室</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-semibold tracking-tight text-zinc-100">Runbook Hybrid RAG 实验室</h2>
+                  {corpusSummary && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-[11px] text-emerald-300 tabular-nums">
+                      基线 {corpusSummary.builtin_count} 篇 + 复盘沉淀 {corpusSummary.postmortem_count} 篇
+                    </span>
+                  )}
+                  <button
+                    onClick={loadCorpus}
+                    title="刷新语料列表"
+                    className="rounded-lg border border-white/[0.08] bg-white/[0.03] p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                  </button>
+                </div>
                 <p className="text-xs text-zinc-400">BM25 词法召回 + PostgreSQL pgvector 语义向量 + RRF 倒排融合 + Cross-Encoder 重排</p>
               </div>
             </div>
@@ -168,6 +210,58 @@ export default function KnowledgeLabTab() {
           </div>
         )}
       </section>
+
+      {corpusSummary && corpusSummary.postmortem_count > 0 && (
+        <section className="surface-card rounded-2xl p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              已沉淀复盘知识（Postmortem Flywheel · {corpusSummary.postmortem_count} 篇）
+            </h3>
+            <span className="text-[11px] text-zinc-500">已热同步至 BM25 与 PostgreSQL pgvector 索引</span>
+          </div>
+          <div className="space-y-2">
+            {corpusSummary.documents
+              .filter((d) => d.source === 'postmortem')
+              .map((doc) => (
+                <div
+                  key={doc.doc_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-[#09090B]/60 px-3.5 py-2.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded border border-indigo-400/30 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[11px] text-indigo-200">
+                        {doc.doc_id}
+                      </span>
+                      <span className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-zinc-400">
+                        {doc.category}
+                      </span>
+                      <span className="truncate font-medium text-zinc-100">{doc.title}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => {
+                        setQuery(doc.title);
+                        handleSearch(doc.title);
+                      }}
+                      className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                    >
+                      立即检索验证
+                    </button>
+                    <button
+                      onClick={() => handleDeletePostmortem(doc.doc_id)}
+                      disabled={deletingId === doc.doc_id}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      删除
+                    </button>
+                  </div>
+                </div>
+              ))}
+          </div>
+        </section>
+      )}
 
       {!resp ? (
         <div className="surface-card flex flex-col items-center justify-center rounded-2xl px-6 py-14 text-center">
