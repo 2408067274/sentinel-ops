@@ -1,0 +1,79 @@
+name: sentinel-ops
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: sentinel-ops-postgres
+    environment:
+      POSTGRES_DB: sentinel_ops
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel_dev_pw
+    ports:
+      - "127.0.0.1:35432:5432"
+    volumes:
+      - sentinel_pg:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinel -d sentinel_ops"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: sentinel-ops-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:36379:6379"
+    volumes:
+      - sentinel_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  order-service:
+    image: eclipse-temurin:25-jdk
+    container_name: sentinel-ops-order-service
+    working_dir: /app
+    command: ["java", "-Xms128m", "-Xmx512m", "-Dfile.encoding=UTF-8", "-jar", "/app/app.jar"]
+    environment:
+      POSTGRES_URL: jdbc:postgresql://postgres:5432/sentinel_ops
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: sentinel_dev_pw
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      LOG_DIR: /app/logs
+      CHAOS_TOKEN: sentinel-chaos-local
+    ports:
+      - "127.0.0.1:38081:8080"
+    volumes:
+      - ./target-service/target/order-service.jar:/app/app.jar:ro
+      - ./logs:/app/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /actuator/health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q UP <&3'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: sentinel-ops-prometheus
+    ports:
+      - "127.0.0.1:39090:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    depends_on:
+      order-service:
+        condition: service_healthy
+
+volumes:
+  sentinel_pg:
+  sentinel_redis:

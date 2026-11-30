@@ -1,0 +1,443 @@
+"""FastAPI MCP Gateway, Redis Stream Async Queue, SSE Events & Multi-Agent Incident API."""
+from __future__ import annotations
+
+import json
+import os
+import random
+import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+import redis as redis_lib
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
+from pydantic import BaseModel, ConfigDict, Field
+
+from .agent.events import (
+    TERMINAL_EVENT_KINDS,
+    AsyncIncidentDispatcher,
+    IncidentEventStore,
+    IncidentMetadataStore,
+    SimpleRateLimiter,
+)
+from .agent.graph import build_incident_graph
+from .agent.llm import LLMError, LLMGateway
+from .agent.mcp_bridge import MCPBridge
+from .agent.models import AgentGuardrailError, ApprovalDecision, IncidentInput
+from .agent.runtime import IncidentConflictError, IncidentNotFoundError, IncidentRuntime
+from .agent.watcher import AutoTriageWatcher, build_alertmanager_incident
+from .mcp.cli import build_mcp_registry
+from .runbook_rag import RetrievalMode
+from .settings import Settings
+
+
+class EnqueueIncidentRequest(IncidentInput):
+    request_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class ChaosInjectBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    durationSeconds: int = Field(default=60, ge=5, le=300)
+    timeoutMs: int = Field(default=50, ge=10, le=5000)
+    mb: int = Field(default=192, ge=16, le=192)
+    trigger_traffic: bool = True
+
+
+class KnowledgeSearchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=1, max_length=400)
+    top_k: int = Field(default=3, ge=1, le=8)
+    mode: RetrievalMode = "hybrid_rerank"
+    category: str | None = Field(default=None, max_length=64)
+
+
+class AutoTriageToggleBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
+def _enqueue_incident_core(app_state: Any, inp: IncidentInput, request_id: str | None) -> dict[str, Any]:
+    row, replayed = app_state.metadata_store.create_or_get_by_request_id(
+        incident_id=inp.incident_id,
+        request_id=request_id,
+        title=inp.title,
+        service=inp.service,
+        severity=inp.severity_hint,
+        status="QUEUED",
+    )
+    if replayed:
+        return {"incident_id": row["incident_id"], "status": row["status"], "idempotent_replay": True}
+
+    if app_state.incident_runtime.get_incident(inp.incident_id) is not None:
+        raise IncidentConflictError("INCIDENT_ALREADY_EXISTS")
+
+    app_state.dispatcher.enqueue(inp)
+    return {"incident_id": inp.incident_id, "status": "QUEUED", "idempotent_replay": False}
+
+
+def _fire_background_traffic(target_url: str, fault_id: str, duration_s: float = 6.0) -> None:
+    def _run() -> None:
+        base = target_url.rstrip("/")
+        deadline = time.monotonic() + duration_s
+
+        def _hit() -> None:
+            with httpx.Client(timeout=4.0, trust_env=False) as client:
+                while time.monotonic() < deadline:
+                    try:
+                        if fault_id == "F01":
+                            client.get(f"{base}/api/orders/search", params={"keyword": "regular_fulfillment_42"})
+                        elif fault_id == "F04":
+                            client.get(f"{base}/api/products/{random.randint(1, 5)}")
+                        else:
+                            pid = 1 if fault_id == "F02" else random.randint(1, 5)
+                            client.post(f"{base}/api/orders", json={"productId": pid, "quantity": 1, "orderRef": f"warroom-{fault_id}"})
+                    except Exception:
+                        pass
+                    time.sleep(0.15)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_hit) for _ in range(4)]
+            for f in futs:
+                f.result()
+
+    threading.Thread(target=_run, name=f"chaos-burst-{fault_id}", daemon=True).start()
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    enable_pgvector: bool = True,
+    use_postgres_checkpointer: bool | None = None,
+    enable_redis_queue: bool | None = None,
+    llm_transport: httpx.BaseTransport | None = None,
+    rate_limit_max_requests: int = 30,
+    enable_auto_watcher: bool | None = None,
+) -> FastAPI:
+    cfg = settings or Settings()
+    pg_cp_enabled = enable_pgvector if use_postgres_checkpointer is None else use_postgres_checkpointer
+    redis_enabled = pg_cp_enabled if enable_redis_queue is None else enable_redis_queue
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        dsn_override = "__DEFAULT__" if enable_pgvector else None
+        registry = build_mcp_registry(cfg, postgres_dsn_override=dsn_override)
+        llm = LLMGateway(cfg, transport=llm_transport)
+        bridge = MCPBridge(registry)
+
+        redis_client = (
+            redis_lib.Redis(host=cfg.redis_host, port=cfg.redis_port, socket_timeout=3.0, decode_responses=True)
+            if redis_enabled
+            else None
+        )
+        event_store = IncidentEventStore(redis_client=redis_client)
+        metadata_store = IncidentMetadataStore(postgres_dsn=cfg.postgres_dsn if pg_cp_enabled else None)
+        rate_limiter = SimpleRateLimiter(max_requests=rate_limit_max_requests, window_seconds=60.0)
+
+        with ExitStack() as stack:
+            if pg_cp_enabled:
+                checkpointer = stack.enter_context(PostgresSaver.from_conn_string(cfg.postgres_dsn))
+                checkpointer.setup()
+            else:
+                checkpointer = MemorySaver()
+
+            graph = build_incident_graph(
+                llm,
+                bridge,
+                cfg,
+                checkpointer,
+                event_sink=event_store.emit,
+            )
+            runtime = IncidentRuntime(graph, event_store=event_store, metadata_store=metadata_store)
+            dispatcher = AsyncIncidentDispatcher(
+                runtime.start_incident,
+                event_store=event_store,
+                metadata_store=metadata_store,
+                redis_client=redis_client,
+            )
+            dispatcher.start()
+
+            watcher_enabled = (
+                enable_auto_watcher
+                if enable_auto_watcher is not None
+                else (cfg.auto_triage_enabled and llm_transport is None and "PYTEST_CURRENT_TEST" not in os.environ)
+            )
+            auto_watcher = AutoTriageWatcher(
+                bridge,
+                lambda inp, req_id: _enqueue_incident_core(app.state, inp, req_id),
+                metadata_store.list_recent,
+                poll_seconds=cfg.auto_triage_poll_seconds,
+                cooldown_seconds=cfg.auto_triage_cooldown_seconds,
+                enabled=watcher_enabled,
+            )
+
+            app.state.settings = cfg
+            app.state.mcp_registry = registry
+            app.state.bridge = bridge
+            app.state.incident_runtime = runtime
+            app.state.event_store = event_store
+            app.state.metadata_store = metadata_store
+            app.state.dispatcher = dispatcher
+            app.state.rate_limiter = rate_limiter
+            app.state.auto_watcher = auto_watcher
+            if watcher_enabled:
+                auto_watcher.start()
+            try:
+                yield
+            finally:
+                auto_watcher.stop()
+                dispatcher.stop()
+                if redis_client is not None:
+                    redis_client.close()
+                llm.close()
+
+    app = FastAPI(title="SentinelOps Agent & MCP Gateway", version="0.3.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:35173", "http://localhost:35173"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(AgentGuardrailError)
+    async def guardrail_error_handler(_request: Request, exc: AgentGuardrailError):
+        return JSONResponse(status_code=422, content={"error": exc.code, "message": exc.message})
+
+    @app.exception_handler(LLMError)
+    async def llm_error_handler(_request: Request, exc: LLMError):
+        return JSONResponse(status_code=exc.status, content={"error": exc.code})
+
+    @app.exception_handler(IncidentConflictError)
+    async def conflict_handler(_request: Request, exc: IncidentConflictError):
+        return JSONResponse(status_code=409, content={"error": exc.code})
+
+    @app.exception_handler(IncidentNotFoundError)
+    async def not_found_handler(_request: Request, _exc: IncidentNotFoundError):
+        return JSONResponse(status_code=404, content={"error": "INCIDENT_NOT_FOUND"})
+
+    def _check_token(provided: str) -> None:
+        expected = cfg.internal_token.get_secret_value()
+        if not expected or not secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            raise HTTPException(status_code=401, detail="UNAUTHORIZED")
+
+    def authorize_internal(x_internal_token: str = Header(default="")) -> None:
+        _check_token(x_internal_token)
+
+    def authorize_sse(
+        x_internal_token: str = Header(default=""),
+        token: str = Query(default=""),
+    ) -> None:
+        _check_token(x_internal_token or token)
+
+    @app.get("/health")
+    def health(request: Request):
+        return {
+            "status": "ok",
+            "mcp_servers": sorted(request.app.state.mcp_registry.keys()),
+        }
+
+    @app.get("/mcp/servers", dependencies=[Depends(authorize_internal)])
+    def list_servers(request: Request):
+        return {
+            "servers": [
+                {"name": name, "read_only": srv.read_only, "tools": [t.name for t in srv._tools.values()]}
+                for name, srv in sorted(request.app.state.mcp_registry.items())
+            ]
+        }
+
+    @app.post("/mcp/{server_name}", dependencies=[Depends(authorize_internal)])
+    async def call_mcp(server_name: str, request: Request):
+        server = request.app.state.mcp_registry.get(server_name)
+        if server is None:
+            raise HTTPException(status_code=404, detail=f"Unknown MCP server: {server_name}")
+        try:
+            payload = await request.json()
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+            )
+        return server.handle_request(payload)
+
+    @app.get("/incidents", dependencies=[Depends(authorize_internal)])
+    def list_incidents(request: Request, limit: int = Query(default=30, ge=1, le=100)):
+        return {"incidents": request.app.state.metadata_store.list_recent(limit=limit)}
+
+    @app.post("/incidents/start", dependencies=[Depends(authorize_internal)])
+    def start_incident(body: IncidentInput, request: Request):
+        return request.app.state.incident_runtime.start_incident(body)
+
+    @app.post("/incidents/enqueue", status_code=202, dependencies=[Depends(authorize_internal)])
+    def enqueue_incident(body: EnqueueIncidentRequest, request: Request):
+        if not request.app.state.rate_limiter.allow("enqueue"):
+            raise HTTPException(status_code=429, detail="RATE_LIMIT_EXCEEDED")
+
+        inp = IncidentInput(**body.model_dump(exclude={"request_id"}))
+        return _enqueue_incident_core(request.app.state, inp, body.request_id)
+
+    @app.post("/webhooks/alertmanager", dependencies=[Depends(authorize_sse)])
+    async def alertmanager_webhook(request: Request):
+        try:
+            payload = await request.json()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="INVALID_JSON") from None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="INVALID_PAYLOAD")
+
+        parsed = build_alertmanager_incident(payload)
+        if parsed is None:
+            return JSONResponse(
+                status_code=200,
+                content={"accepted": False, "reason": "no_firing_alerts", "incident_id": None},
+            )
+        if not request.app.state.rate_limiter.allow("enqueue"):
+            raise HTTPException(status_code=429, detail="RATE_LIMIT_EXCEEDED")
+
+        inp, req_id = parsed
+        result = _enqueue_incident_core(request.app.state, inp, req_id)
+        return JSONResponse(status_code=202, content={"accepted": True, **result})
+
+    @app.get("/auto-triage/status", dependencies=[Depends(authorize_internal)])
+    def auto_triage_status(request: Request):
+        return request.app.state.auto_watcher.status()
+
+    @app.post("/auto-triage/toggle", dependencies=[Depends(authorize_internal)])
+    def auto_triage_toggle(body: AutoTriageToggleBody, request: Request):
+        return request.app.state.auto_watcher.set_enabled(body.enabled)
+
+    @app.get("/incidents/{incident_id}/events", dependencies=[Depends(authorize_sse)])
+    def stream_incident_events(
+        incident_id: str,
+        request: Request,
+        after: int = Query(default=0, ge=0),
+        follow: bool = Query(default=False),
+        last_event_id: str | None = Header(default=None),
+    ):
+        cursor = after
+        if last_event_id is not None and last_event_id.strip().isdigit():
+            cursor = max(cursor, int(last_event_id.strip()))
+
+        store: IncidentEventStore = request.app.state.event_store
+
+        def event_stream():
+            nonlocal cursor
+            idle_polls = 0
+            max_idle_polls = 40
+            while idle_polls < max_idle_polls:
+                batch = store.wait_for_events(incident_id, cursor, timeout=0.5)
+                if not batch:
+                    idle_polls += 1
+                    continue
+                idle_polls = 0
+                terminal_seen = False
+                for ev in batch:
+                    cursor = ev["id"]
+                    yield f"id: {ev['id']}\nevent: {ev['kind']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    if ev["kind"] in TERMINAL_EVENT_KINDS:
+                        terminal_seen = True
+                if terminal_seen and not follow:
+                    break
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/incidents/{incident_id}", dependencies=[Depends(authorize_internal)])
+    def get_incident(incident_id: str, request: Request):
+        result = request.app.state.incident_runtime.get_incident(incident_id)
+        if result is None:
+            raise IncidentNotFoundError(incident_id)
+        return result
+
+    @app.post("/incidents/{incident_id}/approve", dependencies=[Depends(authorize_internal)])
+    def approve_incident(incident_id: str, body: ApprovalDecision, request: Request):
+        return request.app.state.incident_runtime.approve_incident(incident_id, body)
+
+    @app.get("/telemetry/live", dependencies=[Depends(authorize_internal)])
+    def live_telemetry(request: Request):
+        bridge: MCPBridge = request.app.state.bridge
+        _, metrics_res, _ = bridge.call_tool("metrics-mcp", "get_service_health_metrics", {"service": "order-service"})
+        _, alerts_res, _ = bridge.call_tool("metrics-mcp", "list_firing_alerts", {})
+        _, cfg_res, _ = bridge.call_tool("repo-config-mcp", "inspect_runtime_config", {})
+        _, locks_res, _ = bridge.call_tool("datastore-mcp", "inspect_pg_locks", {})
+        return {
+            "metrics": metrics_res.get("metrics", {}),
+            "alerts": alerts_res.get("alerts", []),
+            "runtime_config": cfg_res.get("runtime_config", {}),
+            "actuator_health": cfg_res.get("actuator_health", "UNKNOWN"),
+            "pg_locks": {
+                "has_blocking_locks": locks_res.get("has_blocking_locks", False),
+                "blocking_pids": locks_res.get("blocking_pids", []),
+            },
+        }
+
+    @app.post("/chaos/inject/{fault_id}", dependencies=[Depends(authorize_internal)])
+    def proxy_chaos_inject(fault_id: str, request: Request, body: ChaosInjectBody | None = None):
+        req_body = body or ChaosInjectBody()
+        normalized = fault_id.upper()
+        payload = {"durationSeconds": req_body.durationSeconds, "timeoutMs": req_body.timeoutMs, "mb": req_body.mb}
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
+            resp = client.post(
+                f"{cfg.target_service_url.rstrip('/')}/chaos/inject/{normalized}",
+                headers={"X-Chaos-Token": cfg.chaos_token.get_secret_value()},
+                json=payload,
+            )
+        if resp.status_code >= 400:
+            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        request.app.state.auto_watcher.reset_cooldown()
+        if req_body.trigger_traffic:
+            _fire_background_traffic(
+                cfg.target_service_url,
+                normalized,
+                duration_s=20.0 if normalized == "F02" else 12.0,
+            )
+        return resp.json()
+
+    @app.post("/chaos/reset", dependencies=[Depends(authorize_internal)])
+    def proxy_chaos_reset(request: Request):
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
+            resp = client.post(
+                f"{cfg.target_service_url.rstrip('/')}/chaos/reset",
+                headers={"X-Chaos-Token": cfg.chaos_token.get_secret_value()},
+                json={},
+            )
+        if resp.status_code >= 400:
+            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        request.app.state.auto_watcher.reset_cooldown()
+        return resp.json()
+
+    @app.post("/knowledge/search", dependencies=[Depends(authorize_internal)])
+    def knowledge_search(body: KnowledgeSearchBody, request: Request):
+        ok, res, elapsed_ms = request.app.state.bridge.call_tool(
+            "runbook-rag-mcp",
+            "search_runbooks",
+            body.model_dump(exclude_none=True),
+        )
+        if not ok:
+            raise HTTPException(status_code=500, detail=res)
+        return {**res, "elapsed_ms": elapsed_ms}
+
+    @app.get("/benchmarks/summary", dependencies=[Depends(authorize_internal)])
+    def benchmarks_summary():
+        ver_dir = Path(cfg.repo_root) / "verification"
+        reports: dict[str, object] = {}
+        for name in ("phase2-retrieval-eval.json", "phase5-retrieval-bge.json", "phase5-agent-eval.json", "phase5-vllm-vs-deepseek.json"):
+            path = ver_dir / name
+            if path.exists():
+                try:
+                    reports[name] = json.loads(path.read_text(encoding="utf-8"))
+                except ValueError:
+                    pass
+        return {"verification_dir": str(ver_dir), "reports": reports}
+
+    return app

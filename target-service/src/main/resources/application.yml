@@ -1,0 +1,39 @@
+server:
+  port: 8080
+  tomcat:
+    threads:
+      max: 40
+
+spring:
+  application:
+    name: order-service
+  datasource:
+    url: ${POSTGRES_URL:jdbc:postgresql://localhost:35432/sentinel_ops}
+    username: ${POSTGRES_USER:sentinel}
+    password: ${POSTGRES_PASSWORD:sentinel_dev_pw}
+    hikari:
+      pool-name: OrderHikariPool
+      maximum-pool-size: 10
+      minimum-idle: 4
+      connection-timeout: 2500
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:36379}
+      timeout: 1500ms
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+
+sentinel:
+  chaos:
+    token: ${CHAOS_TOKEN:sentinel-chaos-local}

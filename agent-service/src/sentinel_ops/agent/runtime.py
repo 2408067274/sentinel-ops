@@ -1,0 +1,156 @@
+"""Runtime facade managing PostgresSaver checkpoints, metadata index, SSE events, and HITL resume."""
+from __future__ import annotations
+
+from typing import Any
+
+from langgraph.types import Command
+
+from .events import IncidentEventStore, IncidentMetadataStore
+from .models import ApprovalDecision, IncidentInput
+
+
+class IncidentConflictError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+class IncidentNotFoundError(Exception):
+    pass
+
+
+def _thread_config(incident_id: str) -> dict[str, Any]:
+    return {"configurable": {"thread_id": f"incident-{incident_id}"}, "recursion_limit": 24}
+
+
+def _format_snapshot(incident_id: str, snapshot: Any) -> dict[str, Any]:
+    values = snapshot.values or {}
+    pending_approval = None
+    waiting = False
+    for task in snapshot.tasks or ():
+        if getattr(task, "interrupts", None):
+            waiting = True
+            pending_approval = task.interrupts[0].value
+            break
+
+    status = "WAITING_APPROVAL" if waiting else values.get("status", "COMPLETED")
+    return {
+        "incident_id": incident_id,
+        "status": status,
+        "pending_approval": pending_approval,
+        "triage_plan": values.get("triage_plan"),
+        "reinvestigate_round": values.get("reinvestigate_round", 0),
+        "investigator_summaries": values.get("investigator_summaries", []),
+        "evidence_items": values.get("evidence_items", []),
+        "verdict": values.get("verdict"),
+        "approval_decision": values.get("approval_decision"),
+        "remediation_result": values.get("remediation_result"),
+        "post_check": values.get("post_check"),
+        "final_report": values.get("final_report"),
+        "timeline": values.get("timeline", []),
+        "token_usage": values.get("token_usage", []),
+    }
+
+
+class IncidentRuntime:
+    def __init__(
+        self,
+        graph: Any,
+        event_store: IncidentEventStore | None = None,
+        metadata_store: IncidentMetadataStore | None = None,
+    ):
+        self.graph = graph
+        self.event_store = event_store
+        self.metadata_store = metadata_store
+
+    def start_incident(self, inp: IncidentInput) -> dict[str, Any]:
+        config = _thread_config(inp.incident_id)
+        existing = self.graph.get_state(config)
+        if existing.values:
+            raise IncidentConflictError("INCIDENT_ALREADY_EXISTS")
+
+        if self.metadata_store is not None:
+            self.metadata_store.create_or_get_by_request_id(
+                incident_id=inp.incident_id,
+                request_id=None,
+                title=inp.title,
+                service=inp.service,
+                severity=inp.severity_hint,
+                status="INVESTIGATING",
+            )
+            self.metadata_store.update_status(inp.incident_id, "INVESTIGATING")
+        if self.event_store is not None:
+            self.event_store.emit(inp.incident_id, "INCIDENT_STARTED", {"title": inp.title, "service": inp.service})
+
+        initial_state = {
+            "incident": inp.model_dump(),
+            "reinvestigate_round": 0,
+            "evidence_items": [],
+            "investigator_summaries": [],
+            "timeline": [],
+            "token_usage": [],
+            "approval_decision": None,
+            "remediation_result": None,
+            "post_check": None,
+            "final_report": None,
+            "status": "STARTED",
+        }
+        try:
+            self.graph.invoke(initial_state, config=config)
+        except Exception as exc:
+            if self.metadata_store is not None:
+                self.metadata_store.update_status(inp.incident_id, "FAILED")
+            if self.event_store is not None:
+                self.event_store.emit(inp.incident_id, "INCIDENT_FAILED", {"error": type(exc).__name__, "message": str(exc)[:300]})
+            raise
+
+        formatted = _format_snapshot(inp.incident_id, self.graph.get_state(config))
+        verdict = formatted.get("verdict") or {}
+        plan = formatted.get("triage_plan") or {}
+        if self.metadata_store is not None:
+            self.metadata_store.update_status(
+                inp.incident_id,
+                formatted["status"],
+                severity=plan.get("severity"),
+                fault_category=verdict.get("fault_category"),
+            )
+        if self.event_store is not None:
+            if formatted["status"] == "WAITING_APPROVAL":
+                self.event_store.emit(inp.incident_id, "WAITING_APPROVAL", formatted.get("pending_approval") or {})
+            else:
+                self.event_store.emit(inp.incident_id, "INCIDENT_COMPLETED", {"status": formatted["status"], "fault_category": verdict.get("fault_category")})
+        return formatted
+
+    def get_incident(self, incident_id: str) -> dict[str, Any] | None:
+        config = _thread_config(incident_id)
+        snapshot = self.graph.get_state(config)
+        if not snapshot.values:
+            return None
+        return _format_snapshot(incident_id, snapshot)
+
+    def approve_incident(self, incident_id: str, decision: ApprovalDecision) -> dict[str, Any]:
+        config = _thread_config(incident_id)
+        snapshot = self.graph.get_state(config)
+        if not snapshot.values:
+            raise IncidentNotFoundError(incident_id)
+        if not any(getattr(t, "interrupts", None) for t in (snapshot.tasks or ())):
+            raise IncidentConflictError("NOT_AWAITING_APPROVAL")
+
+        if self.event_store is not None:
+            self.event_store.emit(
+                incident_id,
+                "APPROVAL_RECORDED",
+                {"approved": decision.approved, "approved_by": decision.approved_by},
+            )
+        self.graph.invoke(Command(resume=decision.model_dump()), config=config)
+        formatted = _format_snapshot(incident_id, self.graph.get_state(config))
+        verdict = formatted.get("verdict") or {}
+        if self.metadata_store is not None:
+            self.metadata_store.update_status(incident_id, formatted["status"], fault_category=verdict.get("fault_category"))
+        if self.event_store is not None:
+            self.event_store.emit(
+                incident_id,
+                "INCIDENT_COMPLETED",
+                {"status": formatted["status"], "post_check": formatted.get("post_check")},
+            )
+        return formatted

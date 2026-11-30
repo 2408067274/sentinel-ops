@@ -1,0 +1,48 @@
+groups:
+  - name: sentinel-ops-order-service
+    rules:
+      - alert: HighHttpErrorRate
+        expr: |
+          sum(rate(http_server_requests_seconds_count{application="order-service",status=~"5.."}[1m]))
+          /
+          clamp_min(sum(rate(http_server_requests_seconds_count{application="order-service"}[1m])), 0.001) > 0.05
+        for: 5s
+        labels:
+          severity: critical
+          service: order-service
+        annotations:
+          summary: "HTTP 5xx error rate exceeds 5% on order-service"
+
+      - alert: HighP99Latency
+        expr: |
+          histogram_quantile(0.99, sum(rate(http_server_requests_seconds_bucket{application="order-service"}[1m])) by (le)) > 0.5
+        for: 5s
+        labels:
+          severity: warning
+          service: order-service
+        annotations:
+          summary: "HTTP P99 latency exceeds 500ms on order-service"
+
+      - alert: HikariPoolExhausted
+        expr: |
+          hikaricp_connections_pending{pool="OrderHikariPool"} > 0
+          or
+          (hikaricp_connections_active{pool="OrderHikariPool"} / clamp_min(hikaricp_connections_max{pool="OrderHikariPool"}, 1)) >= 0.9
+        for: 5s
+        labels:
+          severity: critical
+          service: order-service
+        annotations:
+          summary: "HikariCP connection pool exhausted or saturated"
+
+      - alert: HighJvmHeapUsage
+        expr: |
+          sum(jvm_memory_used_bytes{application="order-service",area="heap"})
+          /
+          clamp_min(sum(jvm_memory_max_bytes{application="order-service",area="heap"}), 1) > 0.75
+        for: 10s
+        labels:
+          severity: warning
+          service: order-service
+        annotations:
+          summary: "JVM heap usage exceeds 75% on order-service"
