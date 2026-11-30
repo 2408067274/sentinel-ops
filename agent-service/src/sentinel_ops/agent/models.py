@@ -79,6 +79,7 @@ class IncidentInput(Contract):
     service: str = Field(default="order-service", min_length=1, max_length=64)
     severity_hint: Literal["P1", "P2", "P3"] = "P1"
     max_reinvestigations: int = Field(default=1, ge=0, le=2)
+    log_since_ts: str | None = Field(default=None, max_length=64)
 
 
 class TriagePlan(LLMContract):

@@ -1,6 +1,7 @@
 """FastAPI MCP Gateway, Redis Stream Async Queue, SSE Events & Multi-Agent Incident API."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import random
@@ -34,6 +35,7 @@ from .agent.mcp_bridge import MCPBridge
 from .agent.models import AgentGuardrailError, ApprovalDecision, IncidentInput
 from .agent.runtime import IncidentConflictError, IncidentNotFoundError, IncidentRuntime
 from .agent.watcher import AutoTriageWatcher, build_alertmanager_incident
+from .db import create_pg_pool
 from .mcp.cli import build_mcp_registry
 from .runbook_rag import RetrievalMode
 from .settings import Settings
@@ -120,6 +122,7 @@ def create_app(
     llm_transport: httpx.BaseTransport | None = None,
     rate_limit_max_requests: int = 30,
     enable_auto_watcher: bool | None = None,
+    worker_concurrency: int | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     pg_cp_enabled = enable_pgvector if use_postgres_checkpointer is None else use_postgres_checkpointer
@@ -128,22 +131,56 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         dsn_override = "__DEFAULT__" if enable_pgvector else None
-        registry = build_mcp_registry(cfg, postgres_dsn_override=dsn_override)
-        llm = LLMGateway(cfg, transport=llm_transport)
-        bridge = MCPBridge(registry)
-
         redis_client = (
             redis_lib.Redis(host=cfg.redis_host, port=cfg.redis_port, socket_timeout=3.0, decode_responses=True)
             if redis_enabled
             else None
         )
-        event_store = IncidentEventStore(redis_client=redis_client)
-        metadata_store = IncidentMetadataStore(postgres_dsn=cfg.postgres_dsn if pg_cp_enabled else None)
-        rate_limiter = SimpleRateLimiter(max_requests=rate_limit_max_requests, window_seconds=60.0)
+        llm = LLMGateway(cfg, transport=llm_transport)
 
         with ExitStack() as stack:
-            if pg_cp_enabled:
-                checkpointer = stack.enter_context(PostgresSaver.from_conn_string(cfg.postgres_dsn))
+            pg_pool = (
+                stack.enter_context(
+                    create_pg_pool(
+                        cfg.postgres_dsn,
+                        min_size=cfg.pg_pool_min_size,
+                        max_size=cfg.pg_pool_max_size,
+                        register_pgvector=True,
+                    )
+                )
+                if (enable_pgvector or pg_cp_enabled)
+                else None
+            )
+            cp_pool = (
+                stack.enter_context(
+                    create_pg_pool(
+                        cfg.postgres_dsn,
+                        min_size=cfg.pg_pool_min_size,
+                        max_size=cfg.pg_pool_max_size,
+                        dict_rows=True,
+                    )
+                )
+                if pg_cp_enabled
+                else None
+            )
+
+            registry = build_mcp_registry(
+                cfg,
+                postgres_dsn_override=dsn_override,
+                pg_pool=pg_pool if enable_pgvector else None,
+                redis_client=redis_client,
+            )
+            bridge = MCPBridge(registry)
+
+            event_store = IncidentEventStore(redis_client=redis_client)
+            metadata_store = IncidentMetadataStore(
+                postgres_dsn=cfg.postgres_dsn if pg_cp_enabled else None,
+                pg_pool=pg_pool if pg_cp_enabled else None,
+            )
+            rate_limiter = SimpleRateLimiter(max_requests=rate_limit_max_requests, window_seconds=60.0)
+
+            if pg_cp_enabled and cp_pool is not None:
+                checkpointer = PostgresSaver(cp_pool)
                 checkpointer.setup()
             else:
                 checkpointer = MemorySaver()
@@ -161,6 +198,7 @@ def create_app(
                 event_store=event_store,
                 metadata_store=metadata_store,
                 redis_client=redis_client,
+                max_workers=worker_concurrency or cfg.worker_concurrency,
             )
             dispatcher.start()
 
@@ -179,6 +217,8 @@ def create_app(
             )
 
             app.state.settings = cfg
+            app.state.pg_pool = pg_pool
+            app.state.cp_pool = cp_pool
             app.state.mcp_registry = registry
             app.state.bridge = bridge
             app.state.incident_runtime = runtime
@@ -242,6 +282,8 @@ def create_app(
         return {
             "status": "ok",
             "mcp_servers": sorted(request.app.state.mcp_registry.keys()),
+            "pg_pool_enabled": request.app.state.pg_pool is not None,
+            "worker_concurrency": request.app.state.dispatcher.max_workers,
         }
 
     @app.get("/mcp/servers", dependencies=[Depends(authorize_internal)])
@@ -314,7 +356,7 @@ def create_app(
         return request.app.state.auto_watcher.set_enabled(body.enabled)
 
     @app.get("/incidents/{incident_id}/events", dependencies=[Depends(authorize_sse)])
-    def stream_incident_events(
+    async def stream_incident_events(
         incident_id: str,
         request: Request,
         after: int = Query(default=0, ge=0),
@@ -327,12 +369,14 @@ def create_app(
 
         store: IncidentEventStore = request.app.state.event_store
 
-        def event_stream():
+        async def event_stream():
             nonlocal cursor
             idle_polls = 0
             max_idle_polls = 40
             while idle_polls < max_idle_polls:
-                batch = store.wait_for_events(incident_id, cursor, timeout=0.5)
+                if await request.is_disconnected():
+                    break
+                batch = await store.wait_for_events_async(incident_id, cursor, timeout=0.5)
                 if not batch:
                     idle_polls += 1
                     continue
@@ -431,7 +475,13 @@ def create_app(
     def benchmarks_summary():
         ver_dir = Path(cfg.repo_root) / "verification"
         reports: dict[str, object] = {}
-        for name in ("phase2-retrieval-eval.json", "phase5-retrieval-bge.json", "phase5-agent-eval.json", "phase5-vllm-vs-deepseek.json"):
+        for name in (
+            "phase2-retrieval-eval.json",
+            "phase5-retrieval-bge.json",
+            "phase5-agent-eval.json",
+            "phase5-model-comparison.json",
+            "phase5-vllm-vs-deepseek.json",
+        ):
             path = ver_dir / name
             if path.exists():
                 try:

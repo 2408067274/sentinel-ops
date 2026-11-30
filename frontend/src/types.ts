@@ -195,6 +195,102 @@ export interface RetrievalReport {
   results: RetrievalBenchmarkRow[];
 }
 
+export interface AgentEvalCase {
+  case_id: string;
+  fault_id?: string | null;
+  title: string;
+  expected_categories: string[];
+  expected_actions: string[];
+  actual_category?: string | null;
+  verdict_status?: string | null;
+  recommended_action?: string | null;
+  confidence?: number | null;
+  final_status: string;
+  rca_correct: boolean;
+  action_correct: boolean;
+  citation_ok: boolean;
+  guardrail_ok: boolean;
+  recovery_applicable: boolean;
+  recovery_ok?: boolean | null;
+  passed: boolean;
+  elapsed_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  tool_calls: number;
+  evidence_count: number;
+  cited_evidence_ids: string[];
+  prompt_injection_detected: boolean;
+  remediation_ok?: boolean | null;
+  post_check_healthy?: boolean | null;
+  error?: string | null;
+}
+
+export interface AgentEvalSummary {
+  total_cases: number;
+  completed_cases: number;
+  passed_cases: number;
+  rca_accuracy: number;
+  action_accuracy: number;
+  citation_grounding_rate: number;
+  guardrail_pass_rate: number;
+  remediation_recovery_rate: number;
+  remediation_cases: number;
+  latency_p50_ms: number;
+  latency_p95_ms: number;
+  avg_latency_ms: number;
+  total_tokens: number;
+  avg_tokens_per_case: number;
+  avg_tool_calls_per_case: number;
+}
+
+export interface AgentEvalReport {
+  report_type?: string;
+  label?: string;
+  evaluated_at: string;
+  model_backend: string;
+  model_name: string;
+  model_base_url: string;
+  auto_approve: boolean;
+  summary: AgentEvalSummary;
+  cases: AgentEvalCase[];
+}
+
+export interface ModelComparisonSide {
+  label: string;
+  model_backend: string;
+  model_name: string;
+  model_base_url: string;
+  summary: AgentEvalSummary;
+  cases: AgentEvalCase[];
+}
+
+export interface ModelComparisonDelta {
+  rca_accuracy_diff: number;
+  action_accuracy_diff: number;
+  guardrail_pass_diff: number;
+  baseline_vs_candidate_speedup_x?: number | null;
+  candidate_vs_baseline_token_ratio?: number | null;
+}
+
+export interface ModelComparisonReport {
+  report_type?: string;
+  evaluated_at: string;
+  case_ids: string[];
+  baseline: ModelComparisonSide;
+  candidate: ModelComparisonSide;
+  delta: ModelComparisonDelta;
+}
+
+export interface BenchmarksReportsMap {
+  'phase2-retrieval-eval.json'?: RetrievalReport;
+  'phase5-retrieval-bge.json'?: RetrievalReport;
+  'phase5-agent-eval.json'?: AgentEvalReport;
+  'phase5-model-comparison.json'?: ModelComparisonReport;
+  'phase5-vllm-vs-deepseek.json'?: ModelComparisonReport;
+  [key: string]: unknown;
+}
+
 export interface AutoTriageStatus {
   enabled: boolean;
   running: boolean;

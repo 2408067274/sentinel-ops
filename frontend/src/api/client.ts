@@ -1,10 +1,10 @@
 import type {
   AutoTriageStatus,
+  BenchmarksReportsMap,
   IncidentDetail,
   IncidentSummaryRow,
   KnowledgeSearchResponse,
   LiveTelemetry,
-  RetrievalReport,
   SSEEventItem,
 } from '../types';
 
@@ -89,7 +89,7 @@ export function searchKnowledge(payload: {
   });
 }
 
-export function fetchBenchmarks(): Promise<{ verification_dir: string; reports: Record<string, RetrievalReport> }> {
+export function fetchBenchmarks(): Promise<{ verification_dir: string; reports: BenchmarksReportsMap }> {
   return apiFetch('/benchmarks/summary');
 }
 

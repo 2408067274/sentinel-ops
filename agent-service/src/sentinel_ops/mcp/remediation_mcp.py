@@ -5,10 +5,11 @@ import hmac
 import json
 
 import httpx
-import psycopg
 import redis
+from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..db import pg_connection
 from ..settings import Settings
 from .protocol import GuardedActionRejected, MCPServer, MCPTool
 
@@ -24,13 +25,18 @@ class TerminatePgArgs(BaseGuardedArgs):
     pid: int = Field(ge=1)
 
 
-def build_remediation_mcp(settings: Settings) -> MCPServer:
+def build_remediation_mcp(
+    settings: Settings,
+    *,
+    pg_pool: ConnectionPool | None = None,
+    redis_client: redis.Redis | None = None,
+) -> MCPServer:
     server = MCPServer("remediation-mcp", read_only=False)
     target_base = settings.target_service_url.rstrip("/")
 
     def _write_audit(incident_id: str, action: str, actor: str, params: dict, outcome: str) -> None:
         try:
-            with psycopg.connect(settings.postgres_dsn, autocommit=True) as conn:
+            with pg_connection(settings.postgres_dsn, pg_pool) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -51,7 +57,7 @@ def build_remediation_mcp(settings: Settings) -> MCPServer:
     def terminate_blocking_pg_backend(args: TerminatePgArgs) -> dict:
         params = {"pid": args.pid}
         _require_approval("terminate_blocking_pg_backend", args, params)
-        with psycopg.connect(settings.postgres_dsn, autocommit=True) as conn:
+        with pg_connection(settings.postgres_dsn, pg_pool) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -88,14 +94,20 @@ def build_remediation_mcp(settings: Settings) -> MCPServer:
 
     def flush_product_cache(args: BaseGuardedArgs) -> dict:
         _require_approval("flush_product_cache", args, {"pattern": "product:*"})
-        client = redis.Redis(host=settings.redis_host, port=settings.redis_port, socket_timeout=3.0, decode_responses=True)
+        owns_client = redis_client is None
+        client = (
+            redis_client
+            if redis_client is not None
+            else redis.Redis(host=settings.redis_host, port=settings.redis_port, socket_timeout=3.0, decode_responses=True)
+        )
         deleted = 0
         try:
             keys = list(client.scan_iter(match="product:*", count=200))
             if keys:
                 deleted = int(client.delete(*keys))
         finally:
-            client.close()
+            if owns_client:
+                client.close()
         _write_audit(args.incident_id, "flush_product_cache", args.approved_by, {"deleted_keys": deleted}, "EXECUTED")
         return {"action": "flush_product_cache", "incident_id": args.incident_id, "deleted_keys": deleted}
 

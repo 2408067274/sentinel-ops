@@ -23,12 +23,14 @@ class SearchLogsArgs(BaseModel):
     keyword: str | None = Field(default=None, max_length=120)
     limit: int = Field(default=20, ge=1, le=50)
     minutes: int = Field(default=30, ge=1, le=1440)
+    since_ts: str | None = Field(default=None, max_length=64)
 
 
 class PatternArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     minutes: int = Field(default=30, ge=1, le=1440)
     top_n: int = Field(default=10, ge=1, le=20)
+    since_ts: str | None = Field(default=None, max_length=64)
 
 
 class TraceArgs(BaseModel):
@@ -40,15 +42,22 @@ def _parse_ts(raw: str) -> datetime | None:
     if not raw:
         return None
     try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
     except ValueError:
         return None
 
 
-def _read_recent_records(log_path: Path, minutes: int) -> list[dict]:
+def _read_recent_records(log_path: Path, minutes: int, since_ts: str | None = None) -> list[dict]:
     if not log_path.exists():
         return []
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    if since_ts:
+        parsed_since = _parse_ts(since_ts)
+        if parsed_since is not None:
+            cutoff = max(cutoff, parsed_since)
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     records: list[dict] = []
     # Scan from recent tail up to 4000 lines for bounded latency
@@ -72,7 +81,7 @@ def build_logs_mcp(settings: Settings) -> MCPServer:
     log_path = settings.log_file_path
 
     def search_error_logs(args: SearchLogsArgs) -> dict:
-        records = _read_recent_records(log_path, args.minutes)
+        records = _read_recent_records(log_path, args.minutes, since_ts=args.since_ts)
         matched: list[dict] = []
         kw_lower = args.keyword.lower() if args.keyword else None
         for rec in reversed(records):
@@ -101,7 +110,7 @@ def build_logs_mcp(settings: Settings) -> MCPServer:
         }
 
     def aggregate_log_patterns(args: PatternArgs) -> dict:
-        records = _read_recent_records(log_path, args.minutes)
+        records = _read_recent_records(log_path, args.minutes, since_ts=args.since_ts)
         counts: Counter[str] = Counter()
         samples: dict[str, list[str]] = {}
         for rec in records:

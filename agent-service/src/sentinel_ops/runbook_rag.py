@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 import httpx
-import psycopg
 from pgvector.psycopg import register_vector
+from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
+
+from .db import pg_connection
 
 RetrievalMode = Literal["bm25", "pgvector_dense", "hybrid_rrf", "hybrid_rerank"]
 
@@ -322,6 +324,7 @@ class PgVectorRunbookStore:
         documents: list[RunbookDocument],
         *,
         postgres_dsn: str | None = None,
+        pg_pool: ConnectionPool | None = None,
         embedder: DenseEmbedder | None = None,
         reranker: Reranker | None = None,
         rrf_k: int = 60,
@@ -330,6 +333,7 @@ class PgVectorRunbookStore:
         self._by_id = {doc.doc_id: doc for doc in documents}
         self._idx_by_id = {doc.doc_id: idx for idx, doc in enumerate(documents)}
         self.postgres_dsn = postgres_dsn
+        self.pg_pool = pg_pool
         self.embedder: DenseEmbedder = embedder or OfflineProjectionEmbedder()
         self.reranker: Reranker = reranker or OfflineCrossFeatureReranker()
         self.bm25 = BM25Index(documents)
@@ -343,6 +347,7 @@ class PgVectorRunbookStore:
         *,
         corpus_path: Path | None = None,
         postgres_dsn: str | None = None,
+        pg_pool: ConnectionPool | None = None,
         embedder: DenseEmbedder | None = None,
         reranker: Reranker | None = None,
     ) -> PgVectorRunbookStore:
@@ -351,20 +356,19 @@ class PgVectorRunbookStore:
         else:
             raw = json.loads(files("sentinel_ops").joinpath("knowledge/runbooks.json").read_text(encoding="utf-8"))
         docs = [RunbookDocument.model_validate(item) for item in raw]
-        return cls(docs, postgres_dsn=postgres_dsn, embedder=embedder, reranker=reranker)
+        return cls(docs, postgres_dsn=postgres_dsn, pg_pool=pg_pool, embedder=embedder, reranker=reranker)
 
-    def _connect(self) -> psycopg.Connection:
-        if not self.postgres_dsn:
-            raise RuntimeError("postgres_dsn is required for pgvector operations")
-        conn = psycopg.connect(self.postgres_dsn, autocommit=True)
-        register_vector(conn)
-        return conn
+    @property
+    def _has_pg(self) -> bool:
+        return bool(self.postgres_dsn or self.pg_pool)
 
     def ensure_schema(self) -> None:
         dim = self.embedder.dimension
-        with self._connect() as conn:
+        with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
             with conn.cursor() as cur:
                 cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            register_vector(conn)
+            with conn.cursor() as cur:
                 cur.execute(
                     f"""
                     CREATE TABLE IF NOT EXISTS runbook_chunks (
@@ -386,13 +390,13 @@ class PgVectorRunbookStore:
                 )
 
     def index_corpus(self, force: bool = False) -> int:
-        if not self.postgres_dsn:
+        if not self._has_pg:
             self._memory_vectors = self.embedder.embed_texts([d.searchable_text() for d in self.documents])
             return len(self.documents)
 
         self.ensure_schema()
         if not force:
-            with self._connect() as conn:
+            with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         "SELECT count(*) FROM runbook_chunks WHERE embedding_model = %s",
@@ -404,7 +408,7 @@ class PgVectorRunbookStore:
                         return len(self.documents)
 
         vectors = self.embedder.embed_texts([d.searchable_text() for d in self.documents])
-        with self._connect() as conn:
+        with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
             with conn.cursor() as cur:
                 for doc, vec in zip(self.documents, vectors):
                     cur.execute(
@@ -435,7 +439,7 @@ class PgVectorRunbookStore:
         if not self._pg_indexed:
             self.index_corpus()
         q_vec = self.embedder.embed_texts([query])[0]
-        with self._connect() as conn:
+        with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
             with conn.cursor() as cur:
                 if category:
                     cur.execute(
@@ -509,7 +513,7 @@ class PgVectorRunbookStore:
         )
         dense_ranked: list[tuple[int, float]] = []
         if mode in ("pgvector_dense", "hybrid_rrf", "hybrid_rerank"):
-            if self.postgres_dsn:
+            if self._has_pg:
                 dense_ranked = self._dense_search_pgvector(query, max(candidate_pool, top_k), category=category)
             else:
                 dense_ranked = self._dense_search_memory(query, allowed_indices=allowed)
@@ -568,7 +572,7 @@ class PgVectorRunbookStore:
         return RunbookSearchResponse(
             query=query,
             mode=mode,
-            vector_store="pgvector" if self.postgres_dsn else "memory",
+            vector_store="pgvector" if self._has_pg else "memory",
             embedding_backend=self.embedder.backend_name,
             reranker_backend=self.reranker.backend_name,
             hits=hits,

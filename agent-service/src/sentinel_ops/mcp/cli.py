@@ -4,6 +4,9 @@ from __future__ import annotations
 import argparse
 import sys
 
+import redis
+from psycopg_pool import ConnectionPool
+
 from ..runbook_rag import HttpReranker, OpenAICompatibleEmbedder, PgVectorRunbookStore
 from ..settings import Settings
 from .datastore_mcp import build_datastore_mcp
@@ -14,8 +17,15 @@ from .repo_config_mcp import build_repo_config_mcp
 from .runbook_rag_mcp import build_runbook_rag_mcp
 
 
-def build_mcp_registry(settings: Settings, *, postgres_dsn_override: str | None = "__DEFAULT__") -> dict:
+def build_mcp_registry(
+    settings: Settings,
+    *,
+    postgres_dsn_override: str | None = "__DEFAULT__",
+    pg_pool: ConnectionPool | None = None,
+    redis_client: redis.Redis | None = None,
+) -> dict:
     dsn = settings.postgres_dsn if postgres_dsn_override == "__DEFAULT__" else postgres_dsn_override
+    effective_pool = pg_pool if dsn else None
     embedder = (
         OpenAICompatibleEmbedder(
             settings.embedding_base_url,
@@ -35,14 +45,19 @@ def build_mcp_registry(settings: Settings, *, postgres_dsn_override: str | None 
         if settings.reranker_url
         else None
     )
-    store = PgVectorRunbookStore.load_default(postgres_dsn=dsn, embedder=embedder, reranker=reranker)
+    store = PgVectorRunbookStore.load_default(
+        postgres_dsn=dsn,
+        pg_pool=effective_pool,
+        embedder=embedder,
+        reranker=reranker,
+    )
     return {
         "metrics-mcp": build_metrics_mcp(settings),
         "logs-mcp": build_logs_mcp(settings),
-        "datastore-mcp": build_datastore_mcp(settings),
+        "datastore-mcp": build_datastore_mcp(settings, pg_pool=effective_pool, redis_client=redis_client),
         "repo-config-mcp": build_repo_config_mcp(settings),
         "runbook-rag-mcp": build_runbook_rag_mcp(store),
-        "remediation-mcp": build_remediation_mcp(settings),
+        "remediation-mcp": build_remediation_mcp(settings, pg_pool=effective_pool, redis_client=redis_client),
     }
 
 

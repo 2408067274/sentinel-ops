@@ -1,10 +1,11 @@
 """Read-only PostgreSQL & Redis diagnostics MCP server (datastore-mcp)."""
 from __future__ import annotations
 
-import psycopg
 import redis
+from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, ConfigDict
 
+from ..db import pg_connection
 from ..settings import Settings
 from .protocol import MCPServer, MCPTool
 
@@ -18,7 +19,12 @@ class EmptyArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-def build_datastore_mcp(settings: Settings) -> MCPServer:
+def build_datastore_mcp(
+    settings: Settings,
+    *,
+    pg_pool: ConnectionPool | None = None,
+    redis_client: redis.Redis | None = None,
+) -> MCPServer:
     server = MCPServer("datastore-mcp", read_only=True)
 
     def inspect_pg_activity(args: ActivityArgs) -> dict:
@@ -38,7 +44,7 @@ def build_datastore_mcp(settings: Settings) -> MCPServer:
             sql += " AND state <> 'idle'"
         sql += " ORDER BY query_start ASC NULLS LAST LIMIT 40"
 
-        with psycopg.connect(settings.postgres_dsn, autocommit=True) as conn:
+        with pg_connection(settings.postgres_dsn, pg_pool) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql)
                 rows = cur.fetchall()
@@ -84,7 +90,7 @@ def build_datastore_mcp(settings: Settings) -> MCPServer:
               AND (NOT l.granted OR l.mode IN ('RowShareLock', 'ExclusiveLock', 'AccessExclusiveLock'))
             LIMIT 40
         """
-        with psycopg.connect(settings.postgres_dsn, autocommit=True) as conn:
+        with pg_connection(settings.postgres_dsn, pg_pool) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql)
                 block_rows = cur.fetchall()
@@ -127,14 +133,20 @@ def build_datastore_mcp(settings: Settings) -> MCPServer:
         }
 
     def inspect_redis_stats(_args: EmptyArgs) -> dict:
-        client = redis.Redis(host=settings.redis_host, port=settings.redis_port, socket_timeout=3.0, decode_responses=True)
+        owns_client = redis_client is None
+        client = (
+            redis_client
+            if redis_client is not None
+            else redis.Redis(host=settings.redis_host, port=settings.redis_port, socket_timeout=3.0, decode_responses=True)
+        )
         try:
             stats = client.info("stats")
             mem = client.info("memory")
             dbsize = client.dbsize()
             slowlog = client.slowlog_get(5)
         finally:
-            client.close()
+            if owns_client:
+                client.close()
         hits = int(stats.get("keyspace_hits", 0))
         misses = int(stats.get("keyspace_misses", 0))
         total = hits + misses

@@ -1,6 +1,7 @@
 """Durable SSE event log, incident metadata index, rate limiter, and Redis Stream async worker."""
 from __future__ import annotations
 
+import asyncio
 import json
 import queue
 import threading
@@ -10,9 +11,10 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
-import psycopg
 import redis
+from psycopg_pool import ConnectionPool
 
+from ..db import pg_connection
 from .models import IncidentInput
 
 TERMINAL_EVENT_KINDS = frozenset({"WAITING_APPROVAL", "INCIDENT_COMPLETED", "INCIDENT_FAILED"})
@@ -52,6 +54,17 @@ class IncidentEventStore:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._mem_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._async_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = defaultdict(set)
+
+    def _notify_waiters(self, incident_id: str) -> None:
+        with self._cond:
+            self._cond.notify_all()
+            waiters = list(self._async_waiters.get(incident_id, ()))
+        for loop, ev in waiters:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
 
     def emit(self, incident_id: str, kind: str, data: dict[str, Any]) -> dict[str, Any]:
         ts = _utc_now()
@@ -69,8 +82,7 @@ class IncidentEventStore:
                 maxlen=500,
                 approximate=True,
             )
-            with self._cond:
-                self._cond.notify_all()
+            self._notify_waiters(incident_id)
             return event
 
         with self._cond:
@@ -78,8 +90,14 @@ class IncidentEventStore:
             seq = len(bucket) + 1
             event = {"id": seq, "kind": kind, "ts": ts, "incident_id": incident_id, "data": data}
             bucket.append(event)
+            waiters = list(self._async_waiters.get(incident_id, ()))
             self._cond.notify_all()
-            return event
+        for loop, ev in waiters:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+        return event
 
     def read_after(self, incident_id: str, after_id: int = 0) -> list[dict[str, Any]]:
         if self.redis is not None:
@@ -111,22 +129,62 @@ class IncidentEventStore:
             self._cond.wait(timeout=timeout)
         return self.read_after(incident_id, after_id)
 
+    async def wait_for_events_async(
+        self, incident_id: str, after_id: int, timeout: float = 0.5
+    ) -> list[dict[str, Any]]:
+        async def _read() -> list[dict[str, Any]]:
+            if self.redis is not None:
+                return await asyncio.to_thread(self.read_after, incident_id, after_id)
+            return self.read_after(incident_id, after_id)
+
+        events = await _read()
+        if events:
+            return events
+
+        loop = asyncio.get_running_loop()
+        wait_ev = asyncio.Event()
+        key = (loop, wait_ev)
+        with self._lock:
+            self._async_waiters[incident_id].add(key)
+        try:
+            # Close missed-wakeup race between initial read and registering waiter.
+            events = await _read()
+            if events:
+                return events
+            try:
+                await asyncio.wait_for(wait_ev.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+            return await _read()
+        finally:
+            with self._lock:
+                waiters = self._async_waiters.get(incident_id)
+                if waiters is not None:
+                    waiters.discard(key)
+                    if not waiters:
+                        self._async_waiters.pop(incident_id, None)
+
 
 class IncidentMetadataStore:
     """Stores incident index, request_id idempotency, and summary status in Postgres or memory."""
 
-    def __init__(self, postgres_dsn: str | None = None):
+    def __init__(self, postgres_dsn: str | None = None, *, pg_pool: ConnectionPool | None = None):
         self.postgres_dsn = postgres_dsn
+        self.pg_pool = pg_pool
         self._lock = threading.Lock()
         self._mem_rows: dict[str, dict[str, Any]] = {}
         self._mem_req_idx: dict[str, str] = {}
-        if self.postgres_dsn:
+        if self._has_pg:
             self.ensure_schema()
 
+    @property
+    def _has_pg(self) -> bool:
+        return bool(self.postgres_dsn or self.pg_pool)
+
     def ensure_schema(self) -> None:
-        if not self.postgres_dsn:
+        if not self._has_pg:
             return
-        with psycopg.connect(self.postgres_dsn, autocommit=True) as conn:
+        with pg_connection(self.postgres_dsn, self.pg_pool) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -154,8 +212,8 @@ class IncidentMetadataStore:
         severity: str,
         status: str = "QUEUED",
     ) -> tuple[dict[str, Any], bool]:
-        if self.postgres_dsn:
-            with psycopg.connect(self.postgres_dsn, autocommit=True) as conn:
+        if self._has_pg:
+            with pg_connection(self.postgres_dsn, self.pg_pool) as conn:
                 with conn.cursor() as cur:
                     if request_id:
                         cur.execute(
@@ -211,8 +269,8 @@ class IncidentMetadataStore:
         severity: str | None = None,
         fault_category: str | None = None,
     ) -> None:
-        if self.postgres_dsn:
-            with psycopg.connect(self.postgres_dsn, autocommit=True) as conn:
+        if self._has_pg:
+            with pg_connection(self.postgres_dsn, self.pg_pool) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -238,8 +296,8 @@ class IncidentMetadataStore:
                 row["updated_at"] = _utc_now()
 
     def list_recent(self, limit: int = 30) -> list[dict[str, Any]]:
-        if self.postgres_dsn:
-            with psycopg.connect(self.postgres_dsn, autocommit=True) as conn:
+        if self._has_pg:
+            with pg_connection(self.postgres_dsn, self.pg_pool) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -273,7 +331,7 @@ class IncidentMetadataStore:
 
 
 class AsyncIncidentDispatcher:
-    """Dispatches queued IncidentInput jobs via Redis Stream (or memory queue) to IncidentRuntime."""
+    """Dispatches queued IncidentInput jobs via Redis Stream (or memory queue) across concurrent workers."""
 
     STREAM_KEY = "sentinel:incident_queue"
     GROUP_NAME = "sentinel-workers"
@@ -285,16 +343,21 @@ class AsyncIncidentDispatcher:
         event_store: IncidentEventStore,
         metadata_store: IncidentMetadataStore,
         redis_client: redis.Redis | None = None,
+        *,
+        max_workers: int = 2,
     ):
         self.handler = handler
         self.event_store = event_store
         self.metadata_store = metadata_store
         self.redis = redis_client
+        self.max_workers = max(1, max_workers)
         self._mem_queue: queue.Queue[str] = queue.Queue()
         self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._threads: list[threading.Thread] = []
 
     def start(self) -> None:
+        if self._threads:
+            return
         if self.redis is not None:
             try:
                 self.redis.xgroup_create(self.STREAM_KEY, self.GROUP_NAME, id="$", mkstream=True)
@@ -302,14 +365,22 @@ class AsyncIncidentDispatcher:
                 if "BUSYGROUP" not in str(exc):
                     raise
         self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run_loop, name="sentinel-async-worker", daemon=True)
-        self._thread.start()
+        self._threads = []
+        for idx in range(1, self.max_workers + 1):
+            t = threading.Thread(
+                target=self._run_loop,
+                args=(f"worker-{idx}",),
+                name=f"sentinel-async-worker-{idx}",
+                daemon=True,
+            )
+            t.start()
+            self._threads.append(t)
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
+        for t in self._threads:
+            t.join(timeout=3.0)
+        self._threads.clear()
 
     def enqueue(self, inp: IncidentInput) -> None:
         payload_json = inp.model_dump_json()
@@ -323,13 +394,13 @@ class AsyncIncidentDispatcher:
         else:
             self._mem_queue.put(payload_json)
 
-    def _run_loop(self) -> None:
+    def _run_loop(self, consumer_name: str = CONSUMER_NAME) -> None:
         while not self._stop_event.is_set():
             if self.redis is not None:
                 try:
                     entries = self.redis.xreadgroup(
                         self.GROUP_NAME,
-                        self.CONSUMER_NAME,
+                        consumer_name,
                         {self.STREAM_KEY: ">"},
                         count=1,
                         block=200,
@@ -351,8 +422,10 @@ class AsyncIncidentDispatcher:
                     payload_json = self._mem_queue.get(timeout=0.15)
                 except queue.Empty:
                     continue
-                self._process_payload(payload_json)
-                self._mem_queue.task_done()
+                try:
+                    self._process_payload(payload_json)
+                finally:
+                    self._mem_queue.task_done()
 
     def _process_payload(self, payload_json: str) -> None:
         inp = IncidentInput.model_validate_json(payload_json)

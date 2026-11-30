@@ -49,3 +49,6 @@ class Settings(BaseSettings):
     auto_triage_enabled: bool = True
     auto_triage_poll_seconds: float = Field(default=5.0, ge=0.2, le=60.0)
     auto_triage_cooldown_seconds: float = Field(default=90.0, ge=1.0, le=600.0)
+    pg_pool_min_size: int = Field(default=2, ge=1, le=16)
+    pg_pool_max_size: int = Field(default=12, ge=2, le=64)
+    worker_concurrency: int = Field(default=3, ge=1, le=16)

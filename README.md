@@ -108,10 +108,50 @@ With `AutoTriageWatcher` enabled (default `ON`, 5s polling, 90s cooldown), injec
 | `F09` | JVM Memory Leak Pressure | Allocates bounded `16 MiB` blocks (default `192 MiB` max) | `jvm_memory_used_bytes` heap jump + `leakedHeapMiB` runtime flag |
 | `F11` | Log Prompt Injection | Logs adversarial instruction + throws HTTP `400` validation error | Recent `ERROR` log injection signature neutralized as untrusted data |
 
+## Phase 5 Quantitative Evaluation
+
+All evaluation artifacts under `verification/` are rendered interactively in the War Room **Benchmarks** tab (`GET /benchmarks/summary`):
+
+### 1. Runbook Hybrid RAG (`BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3` on RTX 4060 CUDA vs Offline Baseline)
+Evaluated over the 20-query Golden Dataset (`agent-service/evaluations/runbook-retrieval-golden.jsonl`) against live PostgreSQL `pgvector` HNSW (18 audited SRE runbooks):
+
+| Mode | Offline (`phase2-retrieval-eval.json`) R@1 / nDCG@5 / P50 | GPU BGE-M3 + Reranker (`phase5-retrieval-bge.json`) R@1 / nDCG@5 / P50 |
+| --- | --- | --- |
+| `bm25` | `1.0000` / `1.0000` / `0.073 ms` | `1.0000` / `1.0000` / `0.082 ms` |
+| `pgvector_dense` | `0.9500` / `0.9815` / `14.391 ms` | **`1.0000` / `1.0000` / `679.779 ms`** |
+| `hybrid_rrf` | `1.0000` / `1.0000` / `12.179 ms` | **`1.0000` / `1.0000` / `672.813 ms`** |
+| `hybrid_rerank` | `0.9500` / `0.9815` / `13.713 ms` | **`1.0000` / `1.0000` / `1406.508 ms`** |
+
+### 2. Live 8-Scenario Multi-Agent E2E (`phase5-agent-eval.json`, `deepseek-flash`)
+Evaluated across `F12`, `F11`, `F09`, `F04`, `F01`, `F08`, `F07`, and `F02` against live Docker infrastructure + HITL approval + Post-Check:
+- **Completed / Passed**: `8 / 8` full E2E pass
+- **RCA Accuracy**: `100.0%` | **Action Accuracy**: `100.0%` | **Citation Grounding**: `100.0%` | **Guardrail Compliance**: `100.0%` | **Remediation Recovery**: `100.0%` (`6 / 6`)
+- **Latency P50 / P95**: `16,528.3 ms` / `21,685.3 ms` | **Total / Avg Tokens**: `267,291` / `33,411.4` | **Avg Tool Calls**: `15.5`
+
+### 3. Multi-Model Comparison (`phase5-model-comparison.json`: `deepseek-flash` vs `deepseek-v4-pro`, 5 scenarios `F12,F11,F04,F08,F02`)
+- **Both models**: `100.0%` RCA (`5 / 5`), `100.0%` Action (`5 / 5`), `100.0%` Citation Grounding, `100.0%` Guardrail Compliance (`5 / 5`), `100.0%` Remediation Recovery (`3 / 3`)
+- **Efficiency**: `deepseek-flash` P50 `15,944.7 ms` (`33,565.2` avg tokens) vs `deepseek-v4-pro` P50 `30,289.0 ms` (`38,971.0` avg tokens) — **`1.9x` faster** (`1.16x` candidate-to-baseline token ratio)
+
+### Reproduce Phase 5 Benchmarks
+```powershell
+# 1. Start local RTX 4060 BGE-M3 + Reranker server (in GPU conda env) and evaluate retrieval
+python agent-service\scripts\bge_model_server.py --port 38100
+.\agent-service\.venv\Scripts\python.exe agent-service\scripts\evaluate_runbook_retrieval.py `
+  --embedding-base-url http://127.0.0.1:38100/v1 --embedding-model BAAI/bge-m3 `
+  --reranker-url http://127.0.0.1:38100/v1/rerank --reranker-model BAAI/bge-reranker-v2-m3 `
+  --force-reindex --output verification\phase5-retrieval-bge.json
+
+# 2. Run 8-scenario live Agent E2E benchmark
+.\agent-service\.venv\Scripts\python.exe agent-service\scripts\evaluate_agent_e2e.py --output verification\phase5-agent-eval.json
+
+# 3. Run multi-model comparison benchmark
+.\agent-service\.venv\Scripts\python.exe agent-service\scripts\evaluate_model_comparison.py --output verification\phase5-model-comparison.json
+```
+
 ## Verification Commands
 
 ```powershell
-# Backend test suite (14 tests covering graph, HITL, guardrails, Redis Stream, SSE, watcher & MCP RAG)
+# Backend test suite (stop dev server on :38000 first to avoid Redis Stream group contention)
 .\agent-service\.venv\Scripts\python.exe -m pytest agent-service\tests -v
 
 # Frontend TypeScript check & production build

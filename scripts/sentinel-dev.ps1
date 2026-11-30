@@ -2,7 +2,9 @@ param(
     [ValidateSet("start", "stop", "restart", "status")]
     [string]$Action = "start",
     [switch]$InstallFrontend,
-    [switch]$OpenBrowser
+    [switch]$OpenBrowser,
+    [switch]$SkipDocker,
+    [switch]$StopDocker
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,6 +31,14 @@ $BackendOutLog = Join-Path $RunDir "backend.out.log"
 $BackendErrLog = Join-Path $RunDir "backend.err.log"
 $FrontendOutLog = Join-Path $RunDir "frontend.out.log"
 $FrontendErrLog = Join-Path $RunDir "frontend.err.log"
+$WslPidFile = Join-Path $RunDir "wsl-keepalive.pid"
+
+$InfraPorts = @(
+    @{ Name = "Postgres"; Port = 35432 },
+    @{ Name = "Redis"; Port = 36379 },
+    @{ Name = "OrderService"; Port = 38081 },
+    @{ Name = "Prometheus"; Port = 39090 }
+)
 
 function Resolve-NodePaths {
     $nodePath = $null
@@ -83,6 +93,126 @@ function Resolve-NodePaths {
         NodeExe = $nodePath
         NpmCmd = $npmPath
     }
+}
+
+function Test-TcpPort([string]$HostName, [int]$Port, [int]$TimeoutMs = 800) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect($HostName, $Port, $null, $null)
+        $connected = $iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)
+        if (-not $connected) {
+            return $false
+        }
+        $client.EndConnect($iar)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        $client.Dispose()
+    }
+}
+
+function Convert-ToWslPath([string]$WinPath) {
+    $resolved = (Resolve-Path $WinPath).Path
+    if ($resolved -match '^([A-Za-z]):\\(.*)$') {
+        $drive = $matches[1].ToLower()
+        $rest = $matches[2] -replace '\\', '/'
+        return "/mnt/$drive/$rest"
+    }
+    return ($resolved -replace '\\', '/')
+}
+
+function Ensure-WslKeepalive([string]$Distro) {
+    if (Test-Path $WslPidFile) {
+        $raw = (Get-Content $WslPidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $parsedPid = 0
+        if ($raw -and [int]::TryParse($raw.Trim(), [ref]$parsedPid) -and $parsedPid -gt 0) {
+            if (Get-Process -Id $parsedPid -ErrorAction SilentlyContinue) {
+                return
+            }
+        }
+    }
+    Write-Host "[Infra] Starting background WSL keepalive for $Distro..."
+    $proc = Start-Process -FilePath "wsl.exe" `
+        -ArgumentList @("-d", $Distro, "--", "sh", "-c", "while true; do sleep 3600; done") `
+        -WindowStyle Hidden `
+        -PassThru
+    Set-Content -Path $WslPidFile -Value $proc.Id -Encoding Ascii
+}
+
+function Invoke-DockerCompose([string[]]$ComposeArgs) {
+    $useNativeDocker = $false
+    $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+    if ($dockerCmd) {
+        try {
+            $null = & docker info 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $useNativeDocker = $true
+            }
+        } catch {
+        }
+    }
+
+    if ($useNativeDocker) {
+        Push-Location $Root
+        try {
+            & docker compose @ComposeArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "docker compose $($ComposeArgs -join ' ') failed with exit code $LASTEXITCODE"
+            }
+        } finally {
+            Pop-Location
+        }
+        return
+    }
+
+    $wslCmd = Get-Command wsl -ErrorAction SilentlyContinue
+    if (-not $wslCmd) {
+        throw "Neither Docker CLI nor WSL was found to run docker compose."
+    }
+
+    $distro = if ($env:SENTINEL_WSL_DISTRO) { $env:SENTINEL_WSL_DISTRO } else { "Ubuntu-24.04" }
+    if ($ComposeArgs.Count -gt 0 -and $ComposeArgs[0] -eq "up") {
+        Ensure-WslKeepalive -Distro $distro
+    }
+    $wslRoot = Convert-ToWslPath -WinPath $Root
+    $argStr = $ComposeArgs -join " "
+    $bashCmd = "cd '$wslRoot' && docker compose $argStr"
+    & wsl -d $distro -- bash -lc $bashCmd
+    if ($LASTEXITCODE -ne 0) {
+        throw "WSL ($distro) docker compose $argStr failed with exit code $LASTEXITCODE"
+    }
+}
+
+function Ensure-DockerInfra {
+    $allReachable = $true
+    foreach ($svc in $InfraPorts) {
+        if (-not (Test-TcpPort -HostName "127.0.0.1" -Port $svc.Port)) {
+            $allReachable = $false
+            break
+        }
+    }
+
+    if ($allReachable) {
+        Write-Host "[Infra] Docker stack already reachable (35432/36379/38081/39090)."
+        return
+    }
+
+    Write-Host "[Infra] Starting Docker lab stack (Postgres, Redis, order-service, Prometheus)..."
+    Invoke-DockerCompose -ComposeArgs @("up", "-d", "--wait")
+
+    $deadline = (Get-Date).AddSeconds(25)
+    while ((Get-Date) -lt $deadline) {
+        $pgOk = Test-TcpPort -HostName "127.0.0.1" -Port 35432
+        $redisOk = Test-TcpPort -HostName "127.0.0.1" -Port 36379
+        if ($pgOk -and $redisOk) {
+            Write-Host "[Infra] Postgres (35432) and Redis (36379) are reachable."
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    }
+
+    throw "Docker stack started, but Postgres (35432) or Redis (36379) is still unreachable on 127.0.0.1."
 }
 
 function Get-ListeningPids([int]$Port) {
@@ -211,20 +341,26 @@ function Start-Frontend {
 }
 
 function Start-All {
+    if (-not $SkipDocker) {
+        Ensure-DockerInfra
+    }
+
     Start-Backend
     Start-Frontend
 
-    $backendOk = Wait-HttpOk -Url $BackendUrl -TimeoutSec 25
+    $backendOk = Wait-HttpOk -Url $BackendUrl -TimeoutSec 35
     $frontendOk = Wait-HttpOk -Url $FrontendUrl -TimeoutSec 20
 
     if (-not $backendOk) {
-        Write-Warning "[Backend] Health check timed out ($BackendUrl). Recent stderr:"
+        Write-Warning "[Backend] Health check timed out ($BackendUrl). Stopping failed process. Recent stderr:"
+        Stop-ServiceByPortAndPid -Name "Backend" -Port $BackendPort -PidFile $BackendPidFile
         if (Test-Path $BackendErrLog) {
             Get-Content $BackendErrLog -Tail 25
         }
     }
     if (-not $frontendOk) {
-        Write-Warning "[Frontend] Health check timed out ($FrontendUrl). Recent stderr:"
+        Write-Warning "[Frontend] Health check timed out ($FrontendUrl). Stopping failed process. Recent stderr:"
+        Stop-ServiceByPortAndPid -Name "Frontend" -Port $FrontendPort -PidFile $FrontendPidFile
         if (Test-Path $FrontendErrLog) {
             Get-Content $FrontendErrLog -Tail 25
         }
@@ -249,9 +385,28 @@ function Start-All {
 function Stop-All {
     Stop-ServiceByPortAndPid -Name "Frontend" -Port $FrontendPort -PidFile $FrontendPidFile
     Stop-ServiceByPortAndPid -Name "Backend" -Port $BackendPort -PidFile $BackendPidFile
+    if ($StopDocker) {
+        Write-Host "[Infra] Stopping Docker lab stack..."
+        Invoke-DockerCompose -ComposeArgs @("down")
+        if (Test-Path $WslPidFile) {
+            $raw = (Get-Content $WslPidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+            $parsedPid = 0
+            if ($raw -and [int]::TryParse($raw.Trim(), [ref]$parsedPid) -and $parsedPid -gt 0) {
+                Stop-Process -Id $parsedPid -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item $WslPidFile -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Show-Status {
+    Write-Host "SentinelOps Infrastructure Status:"
+    foreach ($svc in $InfraPorts) {
+        $up = Test-TcpPort -HostName "127.0.0.1" -Port $svc.Port -TimeoutMs 500
+        $state = if ($up) { "REACHABLE" } else { "STOPPED" }
+        Write-Host ("  {0,-12} (127.0.0.1:{1}): {2}" -f $svc.Name, $svc.Port, $state)
+    }
+
     $bPids = Get-ListeningPids -Port $BackendPort
     $fPids = Get-ListeningPids -Port $FrontendPort
     $bHttp = Wait-HttpOk -Url $BackendUrl -TimeoutSec 2
@@ -261,8 +416,8 @@ function Show-Status {
     $fState = if ($fPids.Count -gt 0 -and $fHttp) { "RUNNING (healthy)" } elseif ($fPids.Count -gt 0) { "LISTENING (unhealthy)" } else { "STOPPED" }
 
     Write-Host "SentinelOps Service Status:"
-    Write-Host ("  Backend  (127.0.0.1:{0}): {1} | PID: {2}" -f $BackendPort, $bState, $(if ($bPids.Count -gt 0) { $bPids -join ", " } else { "-" }))
-    Write-Host ("  Frontend (127.0.0.1:{0}): {1} | PID: {2}" -f $FrontendPort, $fState, $(if ($fPids.Count -gt 0) { $fPids -join ", " } else { "-" }))
+    Write-Host ("  Backend      (127.0.0.1:{0}): {1} | PID: {2}" -f $BackendPort, $bState, $(if ($bPids.Count -gt 0) { $bPids -join ", " } else { "-" }))
+    Write-Host ("  Frontend     (127.0.0.1:{0}): {1} | PID: {2}" -f $FrontendPort, $fState, $(if ($fPids.Count -gt 0) { $fPids -join ", " } else { "-" }))
     Write-Host "  Logs dir: $RunDir"
 }
 

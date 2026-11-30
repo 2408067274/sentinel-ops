@@ -451,3 +451,115 @@ def test_watcher_detects_f09_heap_f11_injection_and_f04_stampede_and_ignores_sta
         client.get(f"/incidents/{res_f04['incident_id']}/events", headers=INTERNAL_HEADERS)
 
         client.post("/auto-triage/toggle", headers=INTERNAL_HEADERS, json={"enabled": False})
+
+
+def test_multi_worker_concurrent_dispatch_and_async_sse():
+    import threading
+
+    cfg = Settings(_env_file=None, post_check_wait_seconds=0.0)
+    base_provider = ScriptedAIOpsProvider(scenario="f12_healthy")
+    counter_lock = threading.Lock()
+    active_calls = 0
+    peak_concurrent = 0
+
+    def slow_supervisor_provider(request: httpx.Request) -> httpx.Response:
+        nonlocal active_calls, peak_concurrent
+        payload = json.loads(request.content)
+        sys_prompt = payload["messages"][0]["content"]
+        if "Triage Supervisor" in sys_prompt:
+            with counter_lock:
+                active_calls += 1
+                peak_concurrent = max(peak_concurrent, active_calls)
+            try:
+                time.sleep(0.3)
+                return base_provider(request)
+            finally:
+                with counter_lock:
+                    active_calls -= 1
+        return base_provider(request)
+
+    inc_1 = f"inc-conc-1-{uuid4().hex[:6]}"
+    inc_2 = f"inc-conc-2-{uuid4().hex[:6]}"
+
+    with TestClient(
+        create_app(
+            cfg,
+            enable_pgvector=False,
+            use_postgres_checkpointer=False,
+            enable_redis_queue=False,
+            llm_transport=httpx.MockTransport(slow_supervisor_provider),
+            worker_concurrency=3,
+        )
+    ) as client:
+        h = client.get("/health").json()
+        assert h["worker_concurrency"] == 3
+        assert h["pg_pool_enabled"] is False
+
+        for idx, iid in enumerate((inc_1, inc_2)):
+            r = client.post(
+                "/incidents/enqueue",
+                headers=INTERNAL_HEADERS,
+                json={
+                    "incident_id": iid,
+                    "request_id": f"req-conc-{idx}-{uuid4().hex[:6]}",
+                    "title": f"并发工单 {idx}",
+                    "description": "验证多 Worker 并发消费与异步 SSE 流",
+                },
+            )
+            assert r.status_code == 202
+
+        ev1 = _parse_sse_frames(client.get(f"/incidents/{inc_1}/events", headers=INTERNAL_HEADERS).text)
+        ev2 = _parse_sse_frames(client.get(f"/incidents/{inc_2}/events", headers=INTERNAL_HEADERS).text)
+        assert ev1[-1]["kind"] == "INCIDENT_COMPLETED"
+        assert ev2[-1]["kind"] == "INCIDENT_COMPLETED"
+        assert peak_concurrent >= 2
+
+
+def test_live_pg_pool_and_checkpointer_pool_wired():
+    from psycopg_pool import ConnectionPool
+
+    cfg = Settings(_env_file=None, post_check_wait_seconds=0.0, worker_concurrency=2)
+    provider = ScriptedAIOpsProvider(scenario="f12_healthy")
+    incident_id = f"inc-pool-{uuid4().hex[:8]}"
+
+    with TestClient(
+        create_app(
+            cfg,
+            enable_pgvector=True,
+            use_postgres_checkpointer=True,
+            enable_redis_queue=True,
+            llm_transport=httpx.MockTransport(provider),
+        )
+    ) as client:
+        assert isinstance(client.app.state.pg_pool, ConnectionPool)
+        assert isinstance(client.app.state.cp_pool, ConnectionPool)
+
+        h = client.get("/health").json()
+        assert h["pg_pool_enabled"] is True
+        assert h["worker_concurrency"] == 2
+
+        tel = client.get("/telemetry/live", headers=INTERNAL_HEADERS)
+        assert tel.status_code == 200
+        assert tel.json()["actuator_health"] == "UP"
+
+        kb = client.post(
+            "/knowledge/search",
+            headers=INTERNAL_HEADERS,
+            json={"query": "FOR UPDATE 行锁阻塞", "top_k": 2, "mode": "hybrid_rerank"},
+        )
+        assert kb.status_code == 200
+        assert kb.json()["vector_store"] == "pgvector"
+
+        enq = client.post(
+            "/incidents/enqueue",
+            headers=INTERNAL_HEADERS,
+            json={
+                "incident_id": incident_id,
+                "request_id": f"req-pool-{uuid4().hex[:8]}",
+                "title": "连接池集成验证",
+                "description": "验证 pg_pool + cp_pool + 多 Worker + 异步 SSE",
+            },
+        )
+        assert enq.status_code == 202
+        events = _parse_sse_frames(client.get(f"/incidents/{incident_id}/events", headers=INTERNAL_HEADERS).text)
+        assert events[-1]["kind"] == "INCIDENT_COMPLETED"
