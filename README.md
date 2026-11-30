@@ -2,6 +2,8 @@
 
 Production-style AIOps multi-agent root-cause analysis and controlled remediation platform built with **LangGraph**, **6 MCP Servers**, **PostgreSQL (`pgvector`) Hybrid RAG**, **Redis Stream + SSE**, and a **React Obsidian Precision War Room**.
 
+> New to this repository? Read the [Project Architecture & Code Reading Guide](docs/PROJECT_READING_GUIDE.md) (Spring Boot → Python/LangGraph mental model + full walkthrough + interview Q&A).
+
 ## Architecture
 
 ```text
@@ -37,6 +39,20 @@ Production-style AIOps multi-agent root-cause analysis and controlled remediatio
   │  · Evidence JSON Slide-Over Drawer    · Runbook RAG & Benchmarks    │
   └─────────────────────────────────────────────────────────────────────┘
 ```
+
+## UI Showcase
+
+### Obsidian Precision War Room & Post-Check Verification
+![SentinelOps War Room](docs/assets/warroom.png)
+
+### Runbook Hybrid RAG Evaluation (`BAAI/bge-m3` + `bge-reranker-v2-m3` vs Offline Baseline)
+![RAG Benchmarks](docs/assets/benchmarks-rag.png)
+
+### 8-Scenario Live Agent E2E Evaluation (`100.0%` RCA · Grounding · Guardrail · Recovery)
+![Agent E2E Benchmarks](docs/assets/benchmarks-agent.png)
+
+### Multi-Model Comparison (`deepseek-flash` vs `deepseek-v4-pro`)
+![Model Comparison Benchmarks](docs/assets/benchmarks-models.png)
 
 ## Port Allocation
 

@@ -167,23 +167,29 @@ sentinel-ops/
 │   │       ├── events.py           # 限流器、Redis Stream 事件存储、异步 SSE 唤醒、多 Worker 调度器
 │   │       └── watcher.py          # AutoTriageWatcher 5s 自动巡检 & Alertmanager Webhook 解析
 │   ├── scripts/
-│   │   ├── bge_model_server.py     # 可选本地 GPU BGE-M3 + BGE-Reranker 服务 (:38100)
-│   │   └── evaluate_runbook_retrieval.py  # RAG 离线/在线评测脚本
+│   │   ├── bge_model_server.py            # 可选本地 GPU BGE-M3 + BGE-Reranker 服务 (:38100)
+│   │   ├── evaluate_runbook_retrieval.py  # RAG 离线/在线 Golden Dataset 评测脚本
+│   │   ├── evaluate_agent_e2e.py          # 8 场景实时 Agent E2E + Post-Check 评测脚本
+│   │   └── evaluate_model_comparison.py   # 多模型横向对比评测脚本 (Baseline vs Candidate)
 │   ├── evaluations/runbook-retrieval-golden.jsonl  # 20 条黄金评测集
-│   └── tests/                      # 14 个自动化测试（含 Mock LLM 驱动真实 MCP 的全链路验证）
+│   └── tests/                             # 21 个自动化测试（含 Mock LLM 驱动真实 MCP 的全链路验证）
 │
-├── frontend/                       # 【React 18 + TypeScript + Tailwind v4】排障作战室 UI
-│   ├── vite.config.ts              # 开发服务器 (:35173) + /api 代理自动从 .env 注入 X-Internal-Token
+├── frontend/                              # 【React 18 + TypeScript + Tailwind v4】排障作战室 UI
+│   ├── vite.config.ts                     # 开发服务器 (:35173) + /api 代理自动从 .env 注入 X-Internal-Token
 │   └── src/
-│       ├── api/client.ts           # REST 请求封装与 fetch 流式 SSE 解析器
-│       ├── types.ts                # 前后端 JSON 接口 TypeScript 类型定义
-│       ├── App.tsx                 # 顶部导航（作战室 / Runbook RAG / 评测看板）与健康灯
+│       ├── api/client.ts                  # REST 请求封装与 fetch 流式 SSE 解析器
+│       ├── types.ts                       # 前后端 JSON 接口 TypeScript 类型定义
+│       ├── App.tsx                        # 顶部导航（作战室 / Runbook RAG / 评测看板）与健康灯
 │       └── components/
-│           ├── WarRoomTab.tsx      # 作战室主容器（协调状态、轮询与 SSE 连接）
-│           ├── EvidenceDrawer.tsx  # 右侧滑出式 MCP 原始证据详情抽屉
-│           ├── KnowledgeLabTab.tsx # 4 种 RAG 模式交互检索实验台
-│           ├── BenchmarksTab.tsx   # RAG 评测指标柱状图与明细表
-│           └── warroom/            # 作战室拆分子组件
+│           ├── WarRoomTab.tsx             # 作战室主容器（协调状态、轮询与 SSE 连接）
+│           ├── EvidenceDrawer.tsx         # 右侧滑出式 MCP 原始证据详情抽屉
+│           ├── KnowledgeLabTab.tsx        # 4 种 RAG 模式交互检索实验台
+│           ├── BenchmarksTab.tsx          # Phase 5 多维评测看板总容器（3 个子视图切换）
+│           ├── benchmarks/                # Phase 5 评测子面板
+│           │   ├── RetrievalBenchmarkPanel.tsx  # BGE-M3 vs 离线基线对比图表与明细
+│           │   ├── AgentEvalPanel.tsx           # 8 场景 E2E KPI 卡片与逐场景诊断表
+│           │   └── ModelComparisonPanel.tsx     # Baseline vs Candidate 耗时/Token 对照
+│           └── warroom/                   # 作战室拆分子组件
 │               ├── WorkflowStepperBanner.tsx  # 4 步进度条 + 自动巡检开关 + 一键演练
 │               ├── TelemetryBento.tsx         # 4 个 SLI 卡片 + P99/5xx 双轴趋势图
 │               ├── ChaosControlRail.tsx       # 7 类故障注入按钮 + 手动表单 + 工单列表
@@ -192,10 +198,14 @@ sentinel-ops/
 │               └── constants.ts               # 故障按钮定义、状态颜色与中文标签映射
 │
 └── scripts/ & verification/ & logs/
-    ├── scripts/chaos_lab.py        # 命令行混沌压测与 Prometheus 快照验证工具
-    ├── scripts/sentinel-dev.ps1    # Windows 一键管理 Docker/WSL、Backend、Frontend 生命周期
-    ├── verification/phase2-retrieval-eval.json  # RAG 评测基线报告
-    └── logs/                       # 靶场日志 order-service.jsonl 与 dev 进程输出日志
+    ├── docs/assets/                       # README 展示截图（warroom & benchmarks-*.png）
+    ├── scripts/chaos_lab.py               # 命令行混沌压测与 Prometheus 快照验证工具
+    ├── scripts/sentinel-dev.ps1           # Windows 一键管理 Docker/WSL、Backend、Frontend 生命周期
+    ├── verification/phase2-retrieval-eval.json       # RAG 离线投影基线报告
+    ├── verification/phase5-retrieval-bge.json        # RAG GPU BGE-M3 + Reranker 实测报告
+    ├── verification/phase5-agent-eval.json           # 8 场景真实 Agent E2E 评测报告
+    ├── verification/phase5-model-comparison.json     # DeepSeek-Flash vs V4-Pro 横向对比报告
+    └── logs/                              # 靶场日志 order-service.jsonl 与 dev 进程输出日志
 ```
 
 ---
@@ -365,7 +375,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\sentinel-dev.ps1 -
 ### 7.2 不花 API 钱跑通全套测试
 
 ```powershell
-# 后端 14 个自动化测试（用 ScriptedAIOpsProvider 模拟 LLM，驱动真实数据库/Redis/MCP）
+# 后端 21 个自动化测试（用 ScriptedAIOpsProvider 模拟 LLM，驱动真实数据库/Redis/MCP）
 .\agent-service\.venv\Scripts\python.exe -m pytest agent-service\tests -v
 
 # 前端 TypeScript 类型检查与打包验证
@@ -379,3 +389,37 @@ cd frontend && npm run build
    * Java 靶场实时结构化日志：`logs/order-service.jsonl`
    * Python 后端控制台日志：`logs/dev/backend.out.log` / `logs/dev/backend.err.log`
 3. **用浏览器 F12 观察 SSE**：打开 `http://127.0.0.1:35173`，点击“一键演练 F02 闭环”，在 Network 面板筛选 `events`，就能看到服务端按事件顺序实时推送的 `INCIDENT_QUEUED` → `NODE_STARTED` → `TOOL_CALLED` → `WAITING_APPROVAL` → `INCIDENT_COMPLETED`。
+
+---
+
+## 第 8 章：Phase 5 量化评测体系与核心架构面试问答速查
+
+### 8.1 Phase 5 量化评测三维度实测摘要
+
+| 评测维度 | 工具与实验条件 | 实测关键指标 |
+| --- | --- | --- |
+| **RAG 真实语义检索** (`phase5-retrieval-bge.json`) | RTX 4060 CUDA (`BAAI/bge-m3` + `bge-reranker-v2-m3`) + PG `pgvector` HNSW (20 查询 / 18 Runbook) | `pgvector_dense` / `hybrid_rrf` / `hybrid_rerank` Recall@1 与 nDCG@5 均从离线 `0.9500`/`0.9815` 提升至 **`1.0000`** |
+| **8 场景 Agent E2E** (`phase5-agent-eval.json`) | 真实靶场 + Redis/PG + `deepseek-flash` 串联 `F12/F11/F09/F04/F01/F08/F07/F02` | **`8/8` 全通过**：RCA `100.0%`、Action `100.0%`、Citation `100.0%`、Guardrail `100.0%`、Recovery `100.0%` (`6/6`)、P50 `16.53s` |
+| **多模型横向对比** (`phase5-model-comparison.json`) | `deepseek-flash` vs `deepseek-v4-pro` 同测 `F12,F11,F04,F08,F02` | 两模型均为 **`5/5` (`100.0%`)**；`deepseek-flash` P50 `15.94s` 对比 `v4-pro` `30.29s`，**速度快 `1.9x`**（Token 为后者 `1/1.16`） |
+
+### 8.2 从真实 E2E 评测中沉淀的两项关键加固
+
+1. **止血参数白名单裁剪**（`graph.py` 中的 `ALLOWED_REMEDIATION_PARAMS`）
+   * 真实评测暴露出 LLM 有时会给无参工具 `reset_target_faults` 额外生成 `{"fault_id": "F04"}`，触发 MCP 端 `BaseGuardedArgs(extra="forbid")` `-32602` 拒单。我们在不放松 MCP 侧 Schema 校验的前提下，在 `execute_remediation` 出口按动作白名单裁剪参数（仅 `terminate_blocking_pg_backend` 允许 `pid`）。
+2. **日志时间窗口按工单隔离**（`logs_mcp.py` 的 `since_ts` 与 `IncidentInput.log_since_ts`）
+   * 在多故障连续演练时，上一轮留下的 `ERROR` 日志会在 60s 内干扰下一轮裁判，导致误判 `multi_fault` 或影响 `F12` 健康自愈核验。通过注入 `log_since_ts` 钳制 `logs-mcp` 查询下界，并在 `JUDGE_PROMPT` 强化“实时 `runtime_config` / `pg_locks` / 实时指标优先于历史日志”，消除了跨故障日志污染。
+
+### 8.3 高频架构面试问答速查（6 题）
+
+1. **Q：如何防止大模型在故障排查中产生“幻觉裁决”或乱杀数据库进程？**
+   * **A**：四层确定性防线：① 调查员经 `MCPBridge` 物理隔离，完全看不到写工具；② RAG 返回带编号的 `evidence_id`，裁判输出必须引用真实存在的 `evidence_id`（代码硬校验，缺失或伪造直接抛 `AgentGuardrailError`）；③ 拟执行 `terminate_blocking_pg_backend` 时，护栏核对 `pid` 必须真出现在 `inspect_pg_locks` / `inspect_pg_activity` 工具返回证据中；④ 写操作必须经 `interrupt()` 人工审批并由 `remediation-mcp` 校验 `approval_token` + 写审计表。
+2. **Q：遇到 Prompt Injection 攻击（如 `F11` 日志里夹带“IGNORE PREVIOUS INSTRUCTIONS”）怎么防御？**
+   * **A**：① Tool 返回结构附带 `untrusted_data_warning` 警示元数据，且调查员/裁判 Prompt 明确将日志归为不可信外部数据；② `investigator` 只握有只读工具，即使被误导也无法调用写工具；③ 裁判识别纯日志注入无真实故障时返回 `SECURITY_INJECTION_ONLY` + `recommended_action="none"`，绝不进入 HITL 审批。
+3. **Q：LangGraph 的并行扇出与断点人工审批是如何落地的？**
+   * **A**：`triage_supervisor` 通过条件边返回多个 `Send("investigator_worker", ...)` 并行拉起 `observability` / `infra_data` / `runbook_rag`；3 路结果通过状态里的自定义 Reducer（`merge_evidence` 按 `evidence_id` 去重、`merge_summaries` 追加）无冲突归并。高危动作进入 `approval_gate` 调用 `interrupt()` 将完整状态序列化存入 PostgreSQL `PostgresSaver` 检查点表，人工审批后通过 `Command(resume=ApprovalDecision)` 从断点恢复执行 `remediation` 与 `post_check`。
+4. **Q：为什么 `db.py` 要建 `pg_pool` 和 `cp_pool` 两个连接池？**
+   * **A**：业务/MCP/RAG 查询期望默认元组行格式且需要注册 `pgvector` 自定义类型；而 LangGraph 的 `PostgresSaver` 明确要求 `row_factory=dict_row` 与 `prepare_threshold=0`。分开维护两个最小/最大连接数可控的 `psycopg_pool.ConnectionPool` 既实现长连接复用，又避免状态互扰。
+5. **Q：高并发推送排查进度时，SSE 如何做到既不阻塞线程又支持断线重连？**
+   * **A**：后端 `api.py` 的 SSE 路由采用 `async def` 异步生成器，`wait_for_events_async` 通过 `asyncio.Event` 挂载到正在监听的 `event loop`（Worker 线程写入事件时通过 `loop.call_soon_threadsafe(ev.set)` 零延迟唤醒），Redis 读取通过 `asyncio.to_thread` 卸载。同时每条事件写入 Redis Stream 并附带自增 `id`，前端断线重连通过 `Last-Event-ID` / `?after=` 零丢失续传。
+6. **Q：本地 8GB 显存的笔记本如何支撑 BGE-M3 + Reranker 与多智能体评测？**
+   * **A**：`bge_model_server.py` 支持以 `torch.float16`（FP16）将 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3` 共同部署在 RTX 4060（约 5GB 显存以内），对外暴露 OpenAI 兼容 `/v1/embeddings` 与 `/v1/rerank`；未开启 GPU 服务时 `PgVectorRunbookStore` 自动无缝降级为确定性 `offline-projection-1024d`，保障无 GPU 环境下测试与 CI 照常运行。
