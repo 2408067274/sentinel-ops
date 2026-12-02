@@ -50,7 +50,11 @@ export default function ChaosControlRail({
 
         <div className="grid grid-cols-2 gap-2">
           {FAULT_BUTTONS.map((f) => {
-            const isActive = activeFlags.some((flag) => flag.startsWith(f.id));
+            const isActive =
+              f.id === 'F10'
+                ? activeFlags.some((flag) => flag.startsWith('F02')) &&
+                  activeFlags.some((flag) => flag.startsWith('F04'))
+                : activeFlags.some((flag) => flag.startsWith(f.id));
             return (
               <button
                 key={f.id}

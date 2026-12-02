@@ -40,6 +40,7 @@ from .db import create_pg_pool, pg_connection
 from .mcp.cli import build_mcp_registry
 from .runbook_rag import RetrievalMode, RunbookDocument
 from .settings import Settings
+from .tracing import configure_langsmith, langsmith_status
 
 
 class EnqueueIncidentRequest(IncidentInput):
@@ -158,6 +159,7 @@ def create_app(
             if redis_enabled
             else None
         )
+        configure_langsmith(cfg)
         llm = LLMGateway(cfg, transport=llm_transport)
 
         with ExitStack() as stack:
@@ -311,6 +313,7 @@ def create_app(
             "mcp_servers": sorted(request.app.state.mcp_registry.keys()),
             "pg_pool_enabled": request.app.state.pg_pool is not None,
             "worker_concurrency": request.app.state.dispatcher.max_workers,
+            "langsmith": langsmith_status(request.app.state.settings),
         }
 
     @app.get("/mcp/servers", dependencies=[Depends(authorize_internal)])
@@ -456,23 +459,36 @@ def create_app(
     def proxy_chaos_inject(fault_id: str, request: Request, body: ChaosInjectBody | None = None):
         req_body = body or ChaosInjectBody()
         normalized = fault_id.upper()
+        sub_faults = ("F02", "F04") if normalized == "F10" else (normalized,)
         payload = {"durationSeconds": req_body.durationSeconds, "timeoutMs": req_body.timeoutMs, "mb": req_body.mb}
+        results: list[dict[str, Any]] = []
         with httpx.Client(timeout=5.0, trust_env=False) as client:
-            resp = client.post(
-                f"{cfg.target_service_url.rstrip('/')}/chaos/inject/{normalized}",
-                headers={"X-Chaos-Token": cfg.chaos_token.get_secret_value()},
-                json=payload,
-            )
-        if resp.status_code >= 400:
-            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+            for sub in sub_faults:
+                resp = client.post(
+                    f"{cfg.target_service_url.rstrip('/')}/chaos/inject/{sub}",
+                    headers={"X-Chaos-Token": cfg.chaos_token.get_secret_value()},
+                    json=payload,
+                )
+                if resp.status_code >= 400:
+                    raise HTTPException(status_code=resp.status_code, detail=resp.text)
+                results.append(resp.json())
         request.app.state.auto_watcher.reset_cooldown()
         if req_body.trigger_traffic:
-            _fire_background_traffic(
-                cfg.target_service_url,
-                normalized,
-                duration_s=20.0 if normalized == "F02" else 12.0,
-            )
-        return resp.json()
+            for sub in sub_faults:
+                _fire_background_traffic(
+                    cfg.target_service_url,
+                    sub,
+                    duration_s=20.0 if sub == "F02" else 12.0,
+                )
+        if normalized == "F10":
+            return {
+                **results[-1],
+                "injected": "F10",
+                "composite": True,
+                "injected_faults": list(sub_faults),
+                "results": results,
+            }
+        return results[0]
 
     @app.post("/chaos/reset", dependencies=[Depends(authorize_internal)])
     def proxy_chaos_reset(request: Request):
@@ -575,6 +591,76 @@ def create_app(
             "doc_id": doc_id,
             "corpus_size": len(request.app.state.runbook_store.documents),
         }
+
+    @app.get("/audit/logs", dependencies=[Depends(authorize_internal)])
+    def list_audit_logs(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        action: str | None = Query(default=None, max_length=64),
+        outcome: str | None = Query(default=None, max_length=32),
+        incident_id: str | None = Query(default=None, max_length=64),
+    ):
+        empty_summary = {"total": 0, "failed_or_denied": 0, "executed": 0, "published": 0}
+        if request.app.state.pg_pool is None:
+            return {"logs": [], "total": 0, "summary": empty_summary, "source": "unavailable"}
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if action and action.strip():
+            clauses.append("action = %s")
+            params.append(action.strip())
+        if outcome and outcome.strip():
+            clauses.append("outcome = %s")
+            params.append(outcome.strip().upper())
+        if incident_id and incident_id.strip():
+            clauses.append("incident_id ILIKE %s")
+            params.append(f"%{incident_id.strip()}%")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with pg_connection(cfg.postgres_dsn, request.app.state.pg_pool) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT id, incident_id, action, actor, params_json, outcome, created_at
+                    FROM incident_audit_logs
+                    {where_sql}
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT %s
+                    """,
+                    (*params, limit),
+                )
+                rows = cur.fetchall()
+                cur.execute(
+                    """
+                    SELECT
+                        COUNT(*)::int AS total,
+                        COUNT(*) FILTER (WHERE outcome IN ('REJECTED', 'DENIED', 'FAILED'))::int AS failed_or_denied,
+                        COUNT(*) FILTER (WHERE outcome = 'EXECUTED')::int AS executed,
+                        COUNT(*) FILTER (WHERE outcome = 'PUBLISHED')::int AS published
+                    FROM incident_audit_logs
+                    """
+                )
+                agg = cur.fetchone() or (0, 0, 0, 0)
+
+        logs = [
+            {
+                "id": int(row[0]),
+                "incident_id": str(row[1]),
+                "action": str(row[2]),
+                "actor": str(row[3]),
+                "params_json": row[4] if isinstance(row[4], dict) else (json.loads(row[4]) if row[4] else {}),
+                "outcome": str(row[5]),
+                "created_at": row[6].isoformat() if hasattr(row[6], "isoformat") else str(row[6]),
+            }
+            for row in rows
+        ]
+        summary = {
+            "total": int(agg[0] or 0),
+            "failed_or_denied": int(agg[1] or 0),
+            "executed": int(agg[2] or 0),
+            "published": int(agg[3] or 0),
+        }
+        return {"logs": logs, "total": len(logs), "summary": summary, "source": "postgres"}
 
     @app.get("/benchmarks/summary", dependencies=[Depends(authorize_internal)])
     def benchmarks_summary():

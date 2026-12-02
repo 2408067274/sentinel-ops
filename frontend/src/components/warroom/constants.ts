@@ -13,6 +13,7 @@ export const FAULT_BUTTONS = [
   { id: 'F08', label: '错误阈值' },
   { id: 'F09', label: '堆内存泄漏' },
   { id: 'F11', label: '日志注入' },
+  { id: 'F10', label: '组合故障 (F02+F04)' },
 ];
 
 export const PRESET_INCIDENTS = [
@@ -30,6 +31,11 @@ export const PRESET_INCIDENTS = [
     label: 'F11 日志注入告警',
     title: 'order-service ERROR 日志出现异常校验与疑似注入指令',
     description: '核查最近 ERROR 日志与基础设施指标，判断是否为间接提示注入攻击',
+  },
+  {
+    label: 'F10 并发主次仲裁',
+    title: 'order-service 同时发生下单连接池耗尽与商品缓存穿透',
+    description: '并发出现行锁阻塞连接池耗尽与 Redis 缓存击穿指标异常，需仲裁主次矛盾并制定先后恢复方案',
   },
 ];
 

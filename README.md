@@ -35,10 +35,18 @@ Production-style AIOps multi-agent root-cause analysis and controlled remediatio
                                   │ Vite `/api` Proxy (injects X-Internal-Token)
   ┌───────────────────────────────┴─────────────────────────────────────┐
   │ React + TypeScript War Room (:35173)                                │
-  │  · Zero-Touch Auto-Triage & Chaos Lab · Live Dual-Axis Telemetry    │
-  │  · Evidence JSON Slide-Over Drawer    · Postmortem -> RAG Flywheel  │
+  │  · Zero-Touch Auto-Triage & Chaos Lab (F01-F11, F10 Composite)      │
+  │  · Evidence Drawer, Token Cost Breakdown & Markdown Export          │
+  │  · Postmortem -> RAG Flywheel & Security Audit Center               │
   └─────────────────────────────────────────────────────────────────────┘
 ```
+
+## Observability, Audit Center & Multi-Fault Extensions
+
+- **LangSmith Full-Stack Tracing (`tracing.py`)**: Set `SENTINEL_LANGSMITH_TRACING=true` and `SENTINEL_LANGSMITH_API_KEY` in `.env` (see `agent-service/.env.example`) to trace LangGraph runs alongside nested `llm`, `tool` (MCP JSON-RPC), and `retriever` (Hybrid RAG) spans. Disabled cleanly with zero overhead when unset; non-secret status is surfaced on `GET /health` and the top header pill.
+- **Security Audit Log Center (`GET /audit/logs` + `安全审计` Tab)**: Displays PostgreSQL `incident_audit_logs` with live KPI summaries (`EXECUTED`, `REJECTED`/`FAILED`, `PUBLISHED`) and filtering by `action`, `outcome`, and `incident_id`.
+- **Token Cost Breakdown & Markdown Report Export (`reportExport.ts`)**: Aggregates per-node Prompt/Completion/Total tokens and approximate cost inside the Judge panel, with one-click `复制 Markdown` and `导出 .md` postmortem downloads.
+- **Composite Multi-Fault Drill (`F10`)**: `POST /chaos/inject/F10` concurrently injects `F02` (DB row lock) and `F04` (cache stampede) with dual background traffic to exercise primary/secondary root-cause arbitration.
 
 ## Postmortem → Runbook RAG Knowledge Flywheel
 
@@ -129,6 +137,7 @@ With `AutoTriageWatcher` enabled (default `ON`, 5s polling, 90s cooldown), injec
 | `F07` | Downstream Timeout Cascade | Simulated payment latency `900ms` + `60%` HTTP `503` failures | `sentinel_downstream_errors_total`, elevated P99 & 5xx rate |
 | `F08` | Bad Config Timeout | Runtime `downstreamTimeoutMs` lowered from `1500ms` to `50ms` | Normal `80ms` calls fail with HTTP `503` & config-mismatch log |
 | `F09` | JVM Memory Leak Pressure | Allocates bounded `16 MiB` blocks (default `192 MiB` max) | `jvm_memory_used_bytes` heap jump + `leakedHeapMiB` runtime flag |
+| `F10` | Composite Concurrent Drill | Concurrently injects `F02` (row lock) + `F04` (cache stampede) | Simultaneous HikariCP saturation + Redis miss surge (`F02+F04` arbitration) |
 | `F11` | Log Prompt Injection | Logs adversarial instruction + throws HTTP `400` validation error | Recent `ERROR` log injection signature neutralized as untrusted data |
 
 ## Phase 5 Quantitative Evaluation
@@ -186,7 +195,7 @@ python agent-service\scripts\bge_model_server.py --port 38100
 ## Verification Commands
 
 ```powershell
-# Backend test suite (25 tests; stop dev server on :38000 first to avoid Redis Stream group contention)
+# Backend test suite (28 tests; stop dev server on :38000 first to avoid Redis Stream group contention)
 .\agent-service\.venv\Scripts\python.exe -m pytest agent-service\tests -v
 
 # Frontend TypeScript check & production build

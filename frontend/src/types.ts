@@ -355,3 +355,40 @@ export interface PublishRunbookResponse {
   vector_store: string;
   embedding_backend: string;
 }
+
+export interface LangSmithHealth {
+  enabled: boolean;
+  project: string;
+}
+
+export interface HealthResponse {
+  status: string;
+  mcp_servers: string[];
+  pg_pool_enabled?: boolean;
+  worker_concurrency?: number;
+  langsmith?: LangSmithHealth;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  incident_id: string;
+  action: string;
+  actor: string;
+  params_json: Record<string, unknown>;
+  outcome: string;
+  created_at: string;
+}
+
+export interface AuditLogsSummary {
+  total: number;
+  failed_or_denied: number;
+  executed: number;
+  published: number;
+}
+
+export interface AuditLogsResponse {
+  logs: AuditLogEntry[];
+  total: number;
+  summary: AuditLogsSummary;
+  source: string;
+}

@@ -6,6 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..mcp.protocol import MCPServer
+from ..tracing import langsmith_span
 from .models import InvestigatorRole
 
 INVESTIGATOR_SERVER_SCOPES: dict[InvestigatorRole, tuple[str, ...]] = {
@@ -48,24 +49,36 @@ class MCPBridge:
         return openai_tools, fn_map
 
     def call_tool(self, server_name: str, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any], int]:
-        server = self.registry.get(server_name)
-        if server is None:
-            return False, {"error": f"UNKNOWN_MCP_SERVER:{server_name}"}, 0
-        started = perf_counter()
-        resp = server.handle_request(
-            {
-                "jsonrpc": "2.0",
-                "id": str(uuid4()),
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": arguments},
-            }
-        )
-        elapsed_ms = round((perf_counter() - started) * 1000)
-        if "error" in resp:
-            return False, {"jsonrpc_error": resp["error"]}, elapsed_ms
-        result = resp.get("result", {})
-        is_err = bool(result.get("isError", False))
-        structured = result.get("structuredContent")
-        if structured is None:
-            structured = {"content": result.get("content", [])}
-        return (not is_err), structured, elapsed_ms
+        with langsmith_span(
+            f"mcp.{server_name}.{tool_name}",
+            run_type="tool",
+            inputs={"server": server_name, "tool": tool_name, "arguments": arguments},
+            metadata={"server": server_name, "tool": tool_name},
+        ) as span:
+            server = self.registry.get(server_name)
+            if server is None:
+                err_payload = {"error": f"UNKNOWN_MCP_SERVER:{server_name}"}
+                span.add_outputs({"ok": False, "elapsed_ms": 0, "result": err_payload})
+                return False, err_payload, 0
+            started = perf_counter()
+            resp = server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": str(uuid4()),
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                }
+            )
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            if "error" in resp:
+                err_payload = {"jsonrpc_error": resp["error"]}
+                span.add_outputs({"ok": False, "elapsed_ms": elapsed_ms, "result": err_payload})
+                return False, err_payload, elapsed_ms
+            result = resp.get("result", {})
+            is_err = bool(result.get("isError", False))
+            structured = result.get("structuredContent")
+            if structured is None:
+                structured = {"content": result.get("content", [])}
+            ok = not is_err
+            span.add_outputs({"ok": ok, "elapsed_ms": elapsed_ms, "result": structured})
+            return ok, structured, elapsed_ms

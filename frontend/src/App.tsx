@@ -1,22 +1,26 @@
 import { useEffect, useState } from 'react';
-import { BarChart3, BookOpen, Radar, Shield } from 'lucide-react';
+import { BarChart3, BookOpen, Radar, Shield, ShieldAlert } from 'lucide-react';
 import { fetchHealth } from './api/client';
+import AuditLogTab from './components/AuditLogTab';
 import BenchmarksTab from './components/BenchmarksTab';
 import KnowledgeLabTab from './components/KnowledgeLabTab';
 import WarRoomTab from './components/WarRoomTab';
+import type { LangSmithHealth } from './types';
 
-type TabKey = 'warroom' | 'knowledge' | 'benchmarks';
+type TabKey = 'warroom' | 'knowledge' | 'benchmarks' | 'audit';
 
 interface HealthSummary {
   ok: boolean;
   mcpCount: number;
   checking: boolean;
+  langsmith?: LangSmithHealth;
 }
 
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof Shield }> = [
   { key: 'warroom', label: '排障作战室', icon: Radar },
   { key: 'knowledge', label: 'Runbook RAG', icon: BookOpen },
   { key: 'benchmarks', label: '评测看板', icon: BarChart3 },
+  { key: 'audit', label: '安全审计', icon: ShieldAlert },
 ];
 
 export default function App() {
@@ -33,6 +37,7 @@ export default function App() {
           ok: res.status === 'ok',
           mcpCount: Array.isArray(res.mcp_servers) ? res.mcp_servers.length : 0,
           checking: false,
+          langsmith: res.langsmith,
         });
       } catch {
         if (!mounted) return;
@@ -88,6 +93,27 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2">
+            {health.ok && health.langsmith && (
+              <div
+                className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium sm:inline-flex ${
+                  health.langsmith.enabled
+                    ? 'border-sky-500/30 bg-sky-500/10 text-sky-300'
+                    : 'border-white/[0.08] bg-white/[0.03] text-zinc-400'
+                }`}
+                title={`LangSmith project: ${health.langsmith.project}`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    health.langsmith.enabled ? 'bg-sky-400' : 'bg-zinc-500'
+                  }`}
+                />
+                <span>
+                  {health.langsmith.enabled
+                    ? `LangSmith: ${health.langsmith.project}`
+                    : 'LangSmith: Off'}
+                </span>
+              </div>
+            )}
             <div
               className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11px] font-medium tabular-nums ${
                 health.checking
@@ -122,6 +148,7 @@ export default function App() {
         {tab === 'warroom' && <WarRoomTab />}
         {tab === 'knowledge' && <KnowledgeLabTab />}
         {tab === 'benchmarks' && <BenchmarksTab />}
+        {tab === 'audit' && <AuditLogTab />}
       </main>
     </div>
   );

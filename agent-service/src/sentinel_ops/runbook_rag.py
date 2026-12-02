@@ -17,6 +17,7 @@ from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
 from .db import pg_connection
+from .tracing import langsmith_span
 
 RetrievalMode = Literal["bm25", "pgvector_dense", "hybrid_rrf", "hybrid_rerank"]
 
@@ -672,81 +673,100 @@ class PgVectorRunbookStore:
         category: str | None = None,
         candidate_pool: int = 12,
     ) -> RunbookSearchResponse:
-        with self._lock:
-            top_k = max(1, min(top_k, 10))
-            allowed = (
-                {idx for idx, doc in enumerate(self.documents) if doc.category == category}
-                if category
-                else None
-            )
-            bm25_ranked = (
-                self.bm25.search(query, allowed_indices=allowed)
-                if mode in ("bm25", "hybrid_rrf", "hybrid_rerank")
-                else []
-            )
-            dense_ranked: list[tuple[int, float]] = []
-            if mode in ("pgvector_dense", "hybrid_rrf", "hybrid_rerank"):
-                if self._has_pg:
-                    dense_ranked = self._dense_search_pgvector(query, max(candidate_pool, top_k), category=category)
-                else:
-                    dense_ranked = self._dense_search_memory(query, allowed_indices=allowed)
-
-            bm25_ranks = {idx: rank for rank, (idx, _) in enumerate(bm25_ranked, start=1)}
-            dense_ranks = {idx: rank for rank, (idx, _) in enumerate(dense_ranked, start=1)}
-
-            rrf_map: dict[int, float] = {}
-            rerank_map: dict[str, float] = {}
-
-            if mode == "bm25":
-                ordered = bm25_ranked[:top_k]
-            elif mode == "pgvector_dense":
-                ordered = dense_ranked[:top_k]
-            else:
-                fused = rrf_fuse(
-                    [[idx for idx, _ in bm25_ranked[:candidate_pool]], [idx for idx, _ in dense_ranked[:candidate_pool]]],
-                    k=self.rrf_k,
+        with langsmith_span(
+            "rag.runbook_search",
+            run_type="retriever",
+            inputs={"query": query, "mode": mode, "top_k": top_k, "category": category},
+            metadata={
+                "vector_store": "pgvector" if self._has_pg else "memory",
+                "embedding_backend": self.embedder.backend_name,
+                "reranker_backend": self.reranker.backend_name,
+            },
+        ) as span:
+            with self._lock:
+                top_k = max(1, min(top_k, 10))
+                allowed = (
+                    {idx for idx, doc in enumerate(self.documents) if doc.category == category}
+                    if category
+                    else None
                 )
-                rrf_map = dict(fused)
-                if mode == "hybrid_rrf":
-                    ordered = fused[:top_k]
-                else:
-                    pool_docs = [self.documents[idx] for idx, _ in fused[:candidate_pool]]
-                    reranked = self.reranker.rerank(query, pool_docs)
-                    rerank_map = dict(reranked)
-                    blended: list[tuple[int, float]] = []
-                    for doc_id, r_score in reranked:
-                        idx = self._idx_by_id[doc_id]
-                        blended.append((idx, r_score + 0.35 * rrf_map.get(idx, 0.0)))
-                    blended.sort(key=lambda item: (-item[1], item[0]))
-                    ordered = blended[:top_k]
+                bm25_ranked = (
+                    self.bm25.search(query, allowed_indices=allowed)
+                    if mode in ("bm25", "hybrid_rrf", "hybrid_rerank")
+                    else []
+                )
+                dense_ranked: list[tuple[int, float]] = []
+                if mode in ("pgvector_dense", "hybrid_rrf", "hybrid_rerank"):
+                    if self._has_pg:
+                        dense_ranked = self._dense_search_pgvector(query, max(candidate_pool, top_k), category=category)
+                    else:
+                        dense_ranked = self._dense_search_memory(query, allowed_indices=allowed)
 
-            hits: list[RunbookHit] = []
-            for idx, score in ordered:
-                doc = self.documents[idx]
-                hits.append(
-                    RunbookHit(
-                        doc_id=doc.doc_id,
-                        category=doc.category,
-                        title=doc.title,
-                        score=round(score, 6),
-                        retrieval_mode=mode,
-                        bm25_rank=bm25_ranks.get(idx),
-                        dense_rank=dense_ranks.get(idx),
-                        rrf_score=round(rrf_map[idx], 6) if idx in rrf_map else None,
-                        rerank_score=round(rerank_map[doc.doc_id], 6) if doc.doc_id in rerank_map else None,
-                        symptoms=doc.symptoms,
-                        root_cause_signals=doc.root_cause_signals,
-                        remediation_steps=doc.remediation_steps,
-                        safe_actions=doc.safe_actions,
-                        reviewed_by=doc.reviewed_by,
-                        version=doc.version,
+                bm25_ranks = {idx: rank for rank, (idx, _) in enumerate(bm25_ranked, start=1)}
+                dense_ranks = {idx: rank for rank, (idx, _) in enumerate(dense_ranked, start=1)}
+
+                rrf_map: dict[int, float] = {}
+                rerank_map: dict[str, float] = {}
+
+                if mode == "bm25":
+                    ordered = bm25_ranked[:top_k]
+                elif mode == "pgvector_dense":
+                    ordered = dense_ranked[:top_k]
+                else:
+                    fused = rrf_fuse(
+                        [[idx for idx, _ in bm25_ranked[:candidate_pool]], [idx for idx, _ in dense_ranked[:candidate_pool]]],
+                        k=self.rrf_k,
                     )
+                    rrf_map = dict(fused)
+                    if mode == "hybrid_rrf":
+                        ordered = fused[:top_k]
+                    else:
+                        pool_docs = [self.documents[idx] for idx, _ in fused[:candidate_pool]]
+                        reranked = self.reranker.rerank(query, pool_docs)
+                        rerank_map = dict(reranked)
+                        blended: list[tuple[int, float]] = []
+                        for doc_id, r_score in reranked:
+                            idx = self._idx_by_id[doc_id]
+                            blended.append((idx, r_score + 0.35 * rrf_map.get(idx, 0.0)))
+                        blended.sort(key=lambda item: (-item[1], item[0]))
+                        ordered = blended[:top_k]
+
+                hits: list[RunbookHit] = []
+                for idx, score in ordered:
+                    doc = self.documents[idx]
+                    hits.append(
+                        RunbookHit(
+                            doc_id=doc.doc_id,
+                            category=doc.category,
+                            title=doc.title,
+                            score=round(score, 6),
+                            retrieval_mode=mode,
+                            bm25_rank=bm25_ranks.get(idx),
+                            dense_rank=dense_ranks.get(idx),
+                            rrf_score=round(rrf_map[idx], 6) if idx in rrf_map else None,
+                            rerank_score=round(rerank_map[doc.doc_id], 6) if doc.doc_id in rerank_map else None,
+                            symptoms=doc.symptoms,
+                            root_cause_signals=doc.root_cause_signals,
+                            remediation_steps=doc.remediation_steps,
+                            safe_actions=doc.safe_actions,
+                            reviewed_by=doc.reviewed_by,
+                            version=doc.version,
+                        )
+                    )
+                resp = RunbookSearchResponse(
+                    query=query,
+                    mode=mode,
+                    vector_store="pgvector" if self._has_pg else "memory",
+                    embedding_backend=self.embedder.backend_name,
+                    reranker_backend=self.reranker.backend_name,
+                    hits=hits,
                 )
-            return RunbookSearchResponse(
-                query=query,
-                mode=mode,
-                vector_store="pgvector" if self._has_pg else "memory",
-                embedding_backend=self.embedder.backend_name,
-                reranker_backend=self.reranker.backend_name,
-                hits=hits,
+            span.add_outputs(
+                {
+                    "documents": [
+                        {"doc_id": h.doc_id, "title": h.title, "category": h.category, "score": h.score}
+                        for h in hits
+                    ]
+                }
             )
+            return resp

@@ -19,8 +19,24 @@ class IncidentNotFoundError(Exception):
     pass
 
 
-def _thread_config(incident_id: str) -> dict[str, Any]:
-    return {"configurable": {"thread_id": f"incident-{incident_id}"}, "recursion_limit": 24}
+def _thread_config(
+    incident_id: str,
+    inp: IncidentInput | None = None,
+    *,
+    phase: str = "investigate",
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {"incident_id": incident_id, "phase": phase}
+    tags = ["sentinel-ops", f"phase:{phase}"]
+    if inp is not None:
+        metadata.update({"service": inp.service, "severity": inp.severity_hint})
+        tags.extend([f"service:{inp.service}", f"severity:{inp.severity_hint}"])
+    return {
+        "configurable": {"thread_id": f"incident-{incident_id}"},
+        "recursion_limit": 24,
+        "run_name": f"incident:{incident_id}:{phase}",
+        "tags": tags,
+        "metadata": metadata,
+    }
 
 
 def _format_snapshot(incident_id: str, snapshot: Any) -> dict[str, Any]:
@@ -64,7 +80,7 @@ class IncidentRuntime:
         self.metadata_store = metadata_store
 
     def start_incident(self, inp: IncidentInput) -> dict[str, Any]:
-        config = _thread_config(inp.incident_id)
+        config = _thread_config(inp.incident_id, inp, phase="investigate")
         existing = self.graph.get_state(config)
         if existing.values:
             raise IncidentConflictError("INCIDENT_ALREADY_EXISTS")
@@ -129,7 +145,7 @@ class IncidentRuntime:
         return _format_snapshot(incident_id, snapshot)
 
     def approve_incident(self, incident_id: str, decision: ApprovalDecision) -> dict[str, Any]:
-        config = _thread_config(incident_id)
+        config = _thread_config(incident_id, phase="resume")
         snapshot = self.graph.get_state(config)
         if not snapshot.values:
             raise IncidentNotFoundError(incident_id)

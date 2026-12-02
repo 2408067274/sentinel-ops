@@ -1,6 +1,8 @@
 import type {
+  AuditLogsResponse,
   AutoTriageStatus,
   BenchmarksReportsMap,
+  HealthResponse,
   IncidentDetail,
   IncidentSummaryRow,
   KnowledgeSearchResponse,
@@ -29,8 +31,23 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await resp.json()) as T;
 }
 
-export function fetchHealth(): Promise<{ status: string; mcp_servers: string[] }> {
+export function fetchHealth(): Promise<HealthResponse> {
   return apiFetch('/health');
+}
+
+export function fetchAuditLogs(filters?: {
+  limit?: number;
+  action?: string;
+  outcome?: string;
+  incident_id?: string;
+}): Promise<AuditLogsResponse> {
+  const params = new URLSearchParams();
+  if (filters?.limit) params.set('limit', String(filters.limit));
+  if (filters?.action) params.set('action', filters.action);
+  if (filters?.outcome) params.set('outcome', filters.outcome);
+  if (filters?.incident_id) params.set('incident_id', filters.incident_id);
+  const qs = params.toString();
+  return apiFetch(`/audit/logs${qs ? `?${qs}` : ''}`);
 }
 
 export function fetchLiveTelemetry(): Promise<LiveTelemetry> {

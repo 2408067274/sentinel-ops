@@ -52,3 +52,7 @@ class Settings(BaseSettings):
     pg_pool_min_size: int = Field(default=2, ge=1, le=16)
     pg_pool_max_size: int = Field(default=12, ge=2, le=64)
     worker_concurrency: int = Field(default=3, ge=1, le=16)
+    langsmith_tracing: bool = False
+    langsmith_api_key: SecretStr = SecretStr("")
+    langsmith_project: str = "sentinel-ops"
+    langsmith_endpoint: str = "https://api.smith.langchain.com"

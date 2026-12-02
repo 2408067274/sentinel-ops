@@ -1,7 +1,23 @@
-import { AlertTriangle, BookPlus, Bot, CheckCircle2, Cpu, ShieldAlert, ShieldCheck, Sparkles, XCircle } from 'lucide-react';
+import { useState } from 'react';
+import {
+  AlertTriangle,
+  BookPlus,
+  Bot,
+  Check,
+  CheckCircle2,
+  Coins,
+  Copy,
+  Cpu,
+  Download,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
 import type { EvidenceRecord, IncidentDetail, SSEEventItem } from '../../types';
 import ExecutionTimeline from './ExecutionTimeline';
 import { INVESTIGATOR_LABELS, statusBadgeClass, statusLabel } from './constants';
+import { buildIncidentMarkdownReport, summarizeTokenUsage } from './reportExport';
 
 interface InvestigationStageProps {
   activeId: string | null;
@@ -44,6 +60,35 @@ export default function InvestigationStage({
   onDraftPostmortem,
   draftingPostmortem,
 }: InvestigationStageProps) {
+  const [copiedMd, setCopiedMd] = useState(false);
+
+  const tokenSummary = detail ? summarizeTokenUsage(detail.token_usage) : null;
+
+  const handleCopyMarkdown = async () => {
+    if (!detail) return;
+    const md = buildIncidentMarkdownReport(detail);
+    try {
+      await navigator.clipboard.writeText(md);
+      setCopiedMd(true);
+      window.setTimeout(() => setCopiedMd(false), 1800);
+    } catch {
+      // Fallback: silent no-op if clipboard API unavailable
+    }
+  };
+
+  const handleDownloadMarkdown = () => {
+    if (!detail) return;
+    const md = buildIncidentMarkdownReport(detail);
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${detail.incident_id}.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
   return (
     <div className="space-y-5 xl:col-span-8">
       {!activeId && !detail && sseEvents.length === 0 && (
@@ -229,6 +274,26 @@ export default function InvestigationStage({
             </div>
             {detail && (
               <div className="flex flex-wrap items-center gap-2">
+                {detail.verdict && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyMarkdown()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+                    >
+                      {copiedMd ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedMd ? '已复制' : '复制 Markdown'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadMarkdown}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      导出 .md
+                    </button>
+                  </>
+                )}
                 {detail.verdict && onDraftPostmortem && (
                   <button
                     onClick={onDraftPostmortem}
@@ -360,6 +425,52 @@ export default function InvestigationStage({
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {tokenSummary && (
+                <div className="border-t border-white/[0.07] pt-4">
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      <Coins className="h-3.5 w-3.5 text-amber-300" />
+                      <span>模型调用与 Token 成本明细</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-300 tabular-nums">
+                      <span>{tokenSummary.totalCalls} calls</span>
+                      <span>·</span>
+                      <span>{tokenSummary.totalTokens.toLocaleString()} tokens</span>
+                      <span>·</span>
+                      <span className="text-emerald-300">~${tokenSummary.estimatedCostUsd.toFixed(5)} USD</span>
+                    </div>
+                  </div>
+                  {tokenSummary.rows.length > 0 && (
+                    <div className="overflow-x-auto rounded-xl border border-white/[0.07]">
+                      <table className="w-full border-collapse text-left font-mono text-[11px] tabular-nums">
+                        <thead className="bg-white/[0.03] text-zinc-400">
+                          <tr>
+                            <th className="px-3 py-1.5 font-medium">Agent 节点</th>
+                            <th className="px-3 py-1.5 text-right font-medium">Prompt</th>
+                            <th className="px-3 py-1.5 text-right font-medium">Completion</th>
+                            <th className="px-3 py-1.5 text-right font-medium">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.05] bg-[#09090B]/45 text-zinc-300">
+                          {tokenSummary.rows.map((row, idx) => (
+                            <tr key={`${row.node}-${idx}`}>
+                              <td className="px-3 py-1.5 font-sans text-zinc-200">{row.label}</td>
+                              <td className="px-3 py-1.5 text-right text-zinc-400">{row.prompt_tokens.toLocaleString()}</td>
+                              <td className="px-3 py-1.5 text-right text-zinc-400">
+                                {row.completion_tokens.toLocaleString()}
+                              </td>
+                              <td className="px-3 py-1.5 text-right font-semibold text-zinc-100">
+                                {row.total_tokens.toLocaleString()}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

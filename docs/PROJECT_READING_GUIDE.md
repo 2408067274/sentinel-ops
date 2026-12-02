@@ -381,7 +381,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\sentinel-dev.ps1 -
 ### 7.2 不花 API 钱跑通全套测试
 
 ```powershell
-# 后端 25 个自动化测试（用 ScriptedAIOpsProvider 模拟 LLM，驱动真实数据库/Redis/MCP/知识飞轮）
+# 后端 28 个自动化测试（用 ScriptedAIOpsProvider 模拟 LLM，驱动真实数据库/Redis/MCP/知识飞轮/审计与 LangSmith）
 .\agent-service\.venv\Scripts\python.exe -m pytest agent-service\tests -v
 
 # 前端 TypeScript 类型检查与打包验证
@@ -430,3 +430,9 @@ cd frontend && npm run build
    * **A**：后端 `api.py` 的 SSE 路由采用 `async def` 异步生成器，`wait_for_events_async` 通过 `asyncio.Event` 挂载到正在监听的 `event loop`（Worker 线程写入事件时通过 `loop.call_soon_threadsafe(ev.set)` 零延迟唤醒），Redis 读取通过 `asyncio.to_thread` 卸载。同时每条事件写入 Redis Stream 并附带自增 `id`，前端断线重连通过 `Last-Event-ID` / `?after=` 零丢失续传。
 6. **Q：本地 8GB 显存的笔记本如何支撑 BGE-M3 + Reranker 与多智能体评测？**
    * **A**：`bge_model_server.py` 支持以 `torch.float16`（FP16）将 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3` 共同部署在 RTX 4060（约 5GB 显存以内），对外暴露 OpenAI 兼容 `/v1/embeddings` 与 `/v1/rerank`；未开启 GPU 服务时 `PgVectorRunbookStore` 自动无缝降级为确定性 `offline-projection-1024d`，保障无 GPU 环境下测试与 CI 照常运行。
+
+### 8.4 Phase 6 闭环飞轮与可观测/安全审计扩展
+* **复盘知识沉淀飞轮**：已完结工单支持经由 `PostmortemModal` 人工复核后热写入 PG `pgvector` 与内存 `BM25Index`，同时写入审计表（`PUBLISHED`），实现自愈经验自动反哺 `runbook-rag-mcp`。
+* **安全审计与合规中心（`GET /audit/logs` + `安全审计` 标签页）**：直接读取 PostgreSQL `incident_audit_logs`，实时统计 `EXECUTED` / `REJECTED`/`FAILED` / `PUBLISHED` 并支持按动作、`outcome` 与工单搜索筛选。
+* **单工单 Token 明细与 Markdown 报告导出**：在 `InvestigationStage` 中按 LangGraph 节点展示 Token 消耗明细与估算费用，并支持一键 `复制 Markdown` / `导出 .md`。
+* **组合并发演练 (`F10`) & 原生 LangSmith 追踪 (`tracing.py`)**：`F10` 一次注入 `F02+F04` 验证多故障主次仲裁；配置 `SENTINEL_LANGSMITH_TRACING=true` 与 `SENTINEL_LANGSMITH_API_KEY` 即可自动串起 LangGraph 全流程与嵌套 `llm` / `tool` / `retriever` Span，未配置时零开销静默关闭并在顶栏展示状态。
