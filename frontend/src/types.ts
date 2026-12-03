@@ -1,3 +1,4 @@
+/** 实时遥测快照：包含 Prometheus 指标、活跃告警、运行态开关及 PG 阻塞锁状态。 */
 export interface LiveTelemetry {
   metrics: {
     http_5xx_rate?: number | null;
@@ -34,6 +35,7 @@ export interface LiveTelemetry {
   };
 }
 
+/** 实时遥测折线图单个时间采样点。 */
 export interface TelemetryPoint {
   ts: string;
   p99Ms: number;
@@ -42,6 +44,7 @@ export interface TelemetryPoint {
   heapMb: number;
 }
 
+/** 历史故障工单列表行摘要。 */
 export interface IncidentSummaryRow {
   incident_id: string;
   request_id?: string | null;
@@ -54,6 +57,7 @@ export interface IncidentSummaryRow {
   updated_at: string;
 }
 
+/** 单次只读 MCP 工具调用产生的可追溯证据记录。 */
 export interface EvidenceRecord {
   evidence_id: string;
   investigator: string;
@@ -65,6 +69,7 @@ export interface EvidenceRecord {
   result: Record<string, unknown>;
 }
 
+/** 并行取证员节点（observability / infra_data / runbook_rag）输出的结构化发现摘要。 */
 export interface InvestigatorSummary {
   investigator: string;
   key_findings: string[];
@@ -74,6 +79,7 @@ export interface InvestigatorSummary {
   model_calls_used: number;
 }
 
+/** Root Cause Judge 裁决结果：含主因分类、置信度、证据引用及推荐白名单自愈动作。 */
 export interface RootCauseVerdict {
   status: string;
   primary_root_cause: string;
@@ -89,6 +95,7 @@ export interface RootCauseVerdict {
   remediation_rationale: string;
 }
 
+/** 受控自愈执行后的自动恢复复检（Post-Check）健康结果。 */
 export interface PostCheckResult {
   verified_healthy: boolean;
   http_5xx_rate?: number | null;
@@ -99,6 +106,7 @@ export interface PostCheckResult {
   summary: string;
 }
 
+/** 故障工单全量详情：涵盖分诊计划、证据链、根因裁决、审批决策、自愈与 Token 用量。 */
 export interface IncidentDetail {
   incident_id: string;
   status: string;
@@ -137,6 +145,7 @@ export interface IncidentDetail {
   token_usage: Array<Record<string, unknown>>;
 }
 
+/** SSE 实时排查事件流单条载荷。 */
 export interface SSEEventItem {
   id: number;
   kind: string;
@@ -145,6 +154,7 @@ export interface SSEEventItem {
   data: Record<string, unknown>;
 }
 
+/** Runbook RAG 检索单条命中结果及其多路融合打分明细。 */
 export interface RunbookHit {
   doc_id: string;
   category: string;
@@ -163,6 +173,7 @@ export interface RunbookHit {
   version: string;
 }
 
+/** Runbook RAG 检索响应：含后端存储/模型元信息与耗时。 */
 export interface KnowledgeSearchResponse {
   query: string;
   mode: string;
@@ -173,6 +184,7 @@ export interface KnowledgeSearchResponse {
   hits: RunbookHit[];
 }
 
+/** 检索评测中按查询难度分类拆解的指标汇总。 */
 export interface RetrievalCategoryMetrics {
   cases: number;
   recall_at_1: number;
@@ -180,6 +192,7 @@ export interface RetrievalCategoryMetrics {
   ndcg_at_5: number;
 }
 
+/** 单种检索模式在评测集上的 Recall/MRR/nDCG 与延迟分位数结果。 */
 export interface RetrievalBenchmarkRow {
   mode: string;
   cases: number;
@@ -193,6 +206,7 @@ export interface RetrievalBenchmarkRow {
   by_category?: Record<string, RetrievalCategoryMetrics>;
 }
 
+/** 完整 RAG 检索基准评测报告结构。 */
 export interface RetrievalReport {
   evaluated_at: string;
   corpus_size: number;
@@ -203,6 +217,7 @@ export interface RetrievalReport {
   results: RetrievalBenchmarkRow[];
 }
 
+/** Agent 端到端评测单个混沌用例结果详情。 */
 export interface AgentEvalCase {
   case_id: string;
   fault_id?: string | null;
@@ -234,6 +249,7 @@ export interface AgentEvalCase {
   error?: string | null;
 }
 
+/** Agent E2E 评测聚合准确率、护栏与延迟/Token 统计。 */
 export interface AgentEvalSummary {
   total_cases: number;
   completed_cases: number;
@@ -252,6 +268,7 @@ export interface AgentEvalSummary {
   avg_tool_calls_per_case: number;
 }
 
+/** Agent 端到端评测完整报告结构。 */
 export interface AgentEvalReport {
   report_type?: string;
   label?: string;
@@ -264,6 +281,7 @@ export interface AgentEvalReport {
   cases: AgentEvalCase[];
 }
 
+/** 多模型横向对比中单侧模型（Baseline 或 Candidate）评测结果。 */
 export interface ModelComparisonSide {
   label: string;
   model_backend: string;
@@ -273,6 +291,7 @@ export interface ModelComparisonSide {
   cases: AgentEvalCase[];
 }
 
+/** 候选模型相对基线模型的准确率差值、加速比与 Token 消耗比。 */
 export interface ModelComparisonDelta {
   rca_accuracy_diff: number;
   action_accuracy_diff: number;
@@ -281,6 +300,7 @@ export interface ModelComparisonDelta {
   candidate_vs_baseline_token_ratio?: number | null;
 }
 
+/** 多模型横向基准对比完整报告。 */
 export interface ModelComparisonReport {
   report_type?: string;
   evaluated_at: string;
@@ -290,6 +310,7 @@ export interface ModelComparisonReport {
   delta: ModelComparisonDelta;
 }
 
+/** `/benchmarks/summary` 返回的各阶段评测 JSON 文件映射表。 */
 export interface BenchmarksReportsMap {
   'phase2-retrieval-eval.json'?: RetrievalReport;
   'phase5-retrieval-bge.json'?: RetrievalReport;
@@ -300,6 +321,7 @@ export interface BenchmarksReportsMap {
   [key: string]: unknown;
 }
 
+/** 后台自动告警巡检守护进程状态与冷却抑制信息。 */
 export interface AutoTriageStatus {
   enabled: boolean;
   running: boolean;
@@ -313,6 +335,7 @@ export interface AutoTriageStatus {
   suppressed_reason?: string | null;
 }
 
+/** 故障复盘飞轮生成的 Runbook 审核草案载荷。 */
 export interface PostmortemDraft {
   doc_id: string;
   category: string;
@@ -330,6 +353,7 @@ export interface PostmortemDraft {
   draft_mode: string;
 }
 
+/** Runbook 语料库单篇文档列表项（区分内置基线与复盘沉淀来源）。 */
 export interface RunbookListItem {
   doc_id: string;
   category: string;
@@ -340,6 +364,7 @@ export interface RunbookListItem {
   source: 'builtin' | 'postmortem';
 }
 
+/** 知识库语料列表与数量分布响应。 */
 export interface RunbookListResponse {
   total: number;
   builtin_count: number;
@@ -347,6 +372,7 @@ export interface RunbookListResponse {
   documents: RunbookListItem[];
 }
 
+/** 复盘 Runbook 发布入库结果：含更新后的语料总数与索引后端信息。 */
 export interface PublishRunbookResponse {
   published: boolean;
   doc_id: string;
@@ -356,11 +382,13 @@ export interface PublishRunbookResponse {
   embedding_backend: string;
 }
 
+/** LangSmith 链路追踪启用状态。 */
 export interface LangSmithHealth {
   enabled: boolean;
   project: string;
 }
 
+/** `/health` 接口返回的服务健康、MCP 挂载列表与并发配置。 */
 export interface HealthResponse {
   status: string;
   mcp_servers: string[];
@@ -369,6 +397,7 @@ export interface HealthResponse {
   langsmith?: LangSmithHealth;
 }
 
+/** PostgreSQL 安全审计日志单条记录。 */
 export interface AuditLogEntry {
   id: number;
   incident_id: string;
@@ -379,6 +408,7 @@ export interface AuditLogEntry {
   created_at: string;
 }
 
+/** 安全审计日志统计聚合摘要。 */
 export interface AuditLogsSummary {
   total: number;
   failed_or_denied: number;
@@ -386,6 +416,7 @@ export interface AuditLogsSummary {
   published: number;
 }
 
+/** `/audit/logs` 接口响应结构。 */
 export interface AuditLogsResponse {
   logs: AuditLogEntry[];
   total: number;

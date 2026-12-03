@@ -1,4 +1,4 @@
-"""6-role SentinelOps LangGraph StateGraph with parallel Send, Reducers, Guardrails, HITL, and Post-Check."""
+"""6 角色 SentinelOps LangGraph 状态图：支持并行 Send 扇出、自定义归约、防幻觉护栏、HITL 中断审批与 Post-Check 复检。"""
 from __future__ import annotations
 
 import json
@@ -87,6 +87,7 @@ _ROLE_PREFIX: dict[InvestigatorRole, str] = {
 
 
 def _clamp_since_ts(requested: Any, floor_ts: str) -> str:
+    """将日志检索起始时间钳位到工单基准时间 `floor_ts` 之后，防止模型回溯查入历史已恢复故障的残留日志。"""
     if not isinstance(requested, str) or not requested.strip():
         return floor_ts
     try:
@@ -102,6 +103,7 @@ def _clamp_since_ts(requested: Any, floor_ts: str) -> str:
 
 
 def _compact_evidence(evidence_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """精简取证记录中的冗余元字段（如参数与耗时），降低汇总阶段大模型上下文 Token 消耗。"""
     compact = []
     for item in evidence_items:
         compact.append(
@@ -125,13 +127,15 @@ def build_incident_graph(
     *,
     event_sink: Callable[[str, str, dict[str, Any]], None] | None = None,
 ):
-    """Build and compile the 6-role SentinelOps LangGraph StateGraph."""
+    """构建并编译 6 角色协同排障的 SentinelOps LangGraph StateGraph。"""
 
     def _emit(incident_id: str, kind: str, data: dict[str, Any]) -> None:
+        """向外部事件流转发节点执行与工具调用的实时遥测事件。"""
         if event_sink is not None:
             event_sink(incident_id, kind, data)
 
     def triage_supervisor(state: IncidentState) -> dict[str, Any]:
+        """分诊主管节点：评估告警严重度并制定需并行派发的专家调查员清单。"""
         incident = state["incident"]
         incident_id = incident["incident_id"]
         existing_summaries = state.get("investigator_summaries") or []
@@ -148,7 +152,7 @@ def build_incident_graph(
             "followup_request": prev_verdict.get("followup_request", "") if prev_verdict else "",
         }
         plan, usage = llm.complete_json(SUPERVISOR_PROMPT, json.dumps(payload, ensure_ascii=False), TriagePlan)
-        # Deduplicate while preserving order
+        # 在保留模型指定顺序的前提下对调查员角色去重
         unique_roles: list[InvestigatorRole] = []
         for r in plan.investigators:
             if r not in unique_roles:
@@ -176,6 +180,7 @@ def build_incident_graph(
         }
 
     def dispatch_investigators(state: IncidentState) -> list[Send]:
+        """条件扇出边：依据分诊计划为每位选定调查员生成独立的 `Send` 并行分支。"""
         plan = state["triage_plan"]
         round_no = state.get("reinvestigate_round", 0)
         focus_queries = plan.get("focus_queries", {})
@@ -193,6 +198,7 @@ def build_incident_graph(
         ]
 
     def investigator_worker(worker_state: dict[str, Any]) -> dict[str, Any]:
+        """受限工具调用的专家调查员节点：在严格预算与角色只读隔离下收集 MCP 证据并汇总。"""
         role: InvestigatorRole = worker_state["role"]
         round_no: int = worker_state["round"]
         incident = worker_state["incident"]
@@ -373,6 +379,7 @@ def build_incident_graph(
         }
 
     def root_cause_judge(state: IncidentState) -> dict[str, Any]:
+        """根因裁决节点：交叉验证并行取证结果并执行反幻觉引用校验与 PID 接地护栏。"""
         incident_id = state["incident"]["incident_id"]
         evidence_items = state.get("evidence_items") or []
         summaries = state.get("investigator_summaries") or []
@@ -389,7 +396,7 @@ def build_incident_graph(
         }
         verdict, usage = llm.complete_json(JUDGE_PROMPT, json.dumps(payload, ensure_ascii=False), RootCauseVerdict)
 
-        # Deterministic anti-hallucination & safety guardrails
+        # 确定性反幻觉与安全护栏：禁止编造不存在的证据 ID 或在无真实锁证据时终止数据库进程
         known_ids = {item["evidence_id"] for item in evidence_items}
         if any(eid not in known_ids for eid in verdict.cited_evidence_ids):
             raise AgentGuardrailError("FABRICATED_EVIDENCE_CITATION", "Verdict cited nonexistent evidence_id")
@@ -397,6 +404,7 @@ def build_incident_graph(
             raise AgentGuardrailError("MISSING_EVIDENCE_CITATION", "Resolved verdict must cite at least one evidence_id")
 
         if verdict.recommended_action == "terminate_blocking_pg_backend":
+            # PID 接地校验：强制要求终止的 PostgreSQL 后端 PID 必须真实出自上游 datastore-mcp 锁/活动会话取证
             pid = verdict.recommended_params.get("pid")
             if not isinstance(pid, int) or isinstance(pid, bool):
                 raise AgentGuardrailError("UNGROUNDED_REMEDIATION_PID", "Missing integer blocking PID")
@@ -467,6 +475,7 @@ def build_incident_graph(
         }
 
     def route_after_judge(state: IncidentState) -> str:
+        """裁决后条件路由：需补充取证时回退复查，有受控动作时挂起审批，否则直接生成报告。"""
         verdict = state["verdict"]
         round_no = state.get("reinvestigate_round", 0)
         max_rounds = state["incident"].get("max_reinvestigations", 1)
@@ -477,6 +486,7 @@ def build_incident_graph(
         return "finalize_report"
 
     def approval_gate(state: IncidentState) -> dict[str, Any]:
+        """HITL 人工审批门控节点：通过 LangGraph `interrupt` 持久化挂起等待操作员确认。"""
         verdict = state["verdict"]
         payload = {
             "kind": "remediation_approval",
@@ -501,16 +511,19 @@ def build_incident_graph(
         }
 
     def route_after_approval(state: IncidentState) -> str:
+        """审批后条件路由：批准则执行修复动作，拒绝则跳过变更直接归档结单。"""
         decision = state.get("approval_decision") or {}
         return "execute_remediation" if decision.get("approved") else "finalize_report"
 
     def execute_remediation(state: IncidentState) -> dict[str, Any]:
+        """受控修复执行节点：过滤参数白名单并由服务端注入审批密钥后调用 `remediation-mcp`。"""
         verdict = state["verdict"]
         decision = state["approval_decision"]
         incident_id = state["incident"]["incident_id"]
         action = verdict["recommended_action"]
         _emit(incident_id, "NODE_STARTED", {"node": "execute_remediation", "action": action})
         raw_params = verdict.get("recommended_params") or {}
+        # 参数白名单过滤与服务端密钥注入：仅允许约定参数透传，approval_token 仅由受信任运行时注入
         allowed_keys = ALLOWED_REMEDIATION_PARAMS.get(action, ())
         safe_params = {k: raw_params[k] for k in allowed_keys if k in raw_params}
         args = {
@@ -535,6 +548,7 @@ def build_incident_graph(
         }
 
     def post_check_verify(state: IncidentState) -> dict[str, Any]:
+        """Post-Check 闭环复检节点：修复后复核 PostgreSQL 阻塞锁、服务 5xx/P99 与运行时故障标志是否清零。"""
         incident_id = state["incident"]["incident_id"]
         _emit(incident_id, "NODE_STARTED", {"node": "post_check_verify"})
         if settings.post_check_wait_seconds > 0:
@@ -596,6 +610,7 @@ def build_incident_graph(
         }
 
     def finalize_report(state: IncidentState) -> dict[str, Any]:
+        """终态汇总节点：聚合全流程模型调用与 Token 消耗、证据引用及复检结论生成结单报告。"""
         usages = state.get("token_usage") or []
         total_prompt = sum(u.get("prompt_tokens", 0) for u in usages)
         total_completion = sum(u.get("completion_tokens", 0) for u in usages)

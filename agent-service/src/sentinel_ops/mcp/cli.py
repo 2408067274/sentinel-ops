@@ -1,4 +1,4 @@
-"""Standalone stdio launcher for any SentinelOps MCP server."""
+"""SentinelOps 各 MCP Server 的独立 stdio 启动入口与统一注册表构建器。"""
 from __future__ import annotations
 
 import argparse
@@ -24,6 +24,8 @@ def build_mcp_registry(
     pg_pool: ConnectionPool | None = None,
     redis_client: redis.Redis | None = None,
 ) -> dict:
+    """根据配置及可选共享 PG 连接池、Redis 客户端构建全部 6 个 MCP Server 注册表。"""
+    # 使用 "__DEFAULT__" 哨兵值区分未传参（采用 settings.postgres_dsn）与显式传入 None（纯内存回退）
     dsn = settings.postgres_dsn if postgres_dsn_override == "__DEFAULT__" else postgres_dsn_override
     effective_pool = pg_pool if dsn else None
     embedder = (
@@ -62,6 +64,7 @@ def build_mcp_registry(
 
 
 def main() -> int:
+    """解析命令行指定的 MCP Server 名称并启动对应的 JSON-RPC stdio 事件循环。"""
     parser = argparse.ArgumentParser(description="Run a SentinelOps MCP server over JSON-RPC stdio.")
     parser.add_argument(
         "server",

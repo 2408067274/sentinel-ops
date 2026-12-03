@@ -30,6 +30,11 @@ import TelemetryBento from './warroom/TelemetryBento';
 import WorkflowStepperBanner from './warroom/WorkflowStepperBanner';
 import { type FlowStep, PRESET_INCIDENTS } from './warroom/constants';
 
+/**
+ * 排障作战室主容器组件：
+ * 统筹靶场实时遥测轮询、自动巡检感知、工单入队与 SSE `Last-Event-ID` 事件流订阅、
+ * HITL 人工审批放行，以及复盘 Runbook 沉淀飞轮弹窗。
+ */
 export default function WarRoomTab() {
   const [telemetry, setTelemetry] = useState<LiveTelemetry | null>(null);
   const [series, setSeries] = useState<TelemetryPoint[]>([]);
@@ -67,6 +72,9 @@ export default function WarRoomTab() {
     activeStatusRef.current = detail?.status ?? null;
   }, [detail?.status]);
 
+  /**
+   * 订阅工单 SSE 实时事件流，并在收到关键状态跃迁事件时刷新工单详情与历史列表。
+   */
   const connectStream = async (incidentId: string, fromSeq: number) => {
     streamAbortRef.current?.abort();
     const controller = new AbortController();
@@ -94,6 +102,7 @@ export default function WarRoomTab() {
     }
   };
 
+  /** 切换当前选中的历史工单：重置时间线序号并重新建立 SSE 订阅。 */
   const handleSelectIncident = async (incidentId: string) => {
     setErrMsg(null);
     setSelectedEvidence(null);
@@ -110,6 +119,10 @@ export default function WarRoomTab() {
     connectStream(incidentId, 0);
   };
 
+  /**
+   * 每 4 秒同步实时遥测、历史工单与自动巡检状态；
+   * 若检测到自动巡检拉起的新工单且当前处于空闲/终态，则自动接入该工单实时流。
+   */
   const refreshTelemetryAndHistory = async () => {
     try {
       const [tel, hist, watcher] = await Promise.all([
@@ -166,6 +179,7 @@ export default function WarRoomTab() {
     };
   }, []);
 
+  /** 生成唯一工单与幂等请求 ID，将告警入队 Redis Stream 并立即订阅 SSE 流。 */
   const startIncident = async (title: string, description: string) => {
     const rand = Math.random().toString(16).slice(2, 8);
     const incidentId = `inc-${Date.now().toString(36)}-${rand}`;
@@ -191,6 +205,7 @@ export default function WarRoomTab() {
     connectStream(incidentId, 0);
   };
 
+  /** 手动表单触发工单排查。 */
   const handleTriggerIncident = async () => {
     setErrMsg(null);
     setBusyMsg('正在提交告警到 Redis Stream 并拉起 6 角色 AI 排查...');
@@ -203,6 +218,7 @@ export default function WarRoomTab() {
     }
   };
 
+  /** 一键演练 F02 数据库行锁全链路：先注入故障与压测流量，1.5s 后自动拉起 AI 排查。 */
   const handleQuickDemoF02 = async () => {
     setErrMsg(null);
     setBusyMsg('① 正在向靶场注入 F02 数据库行锁并产生压测流量...');
@@ -222,6 +238,7 @@ export default function WarRoomTab() {
     }
   };
 
+  /** 注入指定混沌故障并刷新遥测。 */
   const handleChaosInject = async (faultId: string) => {
     setErrMsg(null);
     setBusyMsg(`正在注入故障 ${faultId} 并产生突发压测流量...`);
@@ -235,6 +252,7 @@ export default function WarRoomTab() {
     }
   };
 
+  /** 切换后台自动告警巡检开关。 */
   const handleToggleAutoTriage = async () => {
     setErrMsg(null);
     const nextEnabled = !(autoTriage?.enabled ?? true);
@@ -246,6 +264,7 @@ export default function WarRoomTab() {
     }
   };
 
+  /** 复位靶场全部混沌开关并刷新遥测。 */
   const handleChaosReset = async () => {
     setErrMsg(null);
     setBusyMsg('正在复位靶场全部故障开关...');
@@ -259,6 +278,9 @@ export default function WarRoomTab() {
     }
   };
 
+  /**
+   * 提交 HITL 人工审批决定：批准时强制校验复核勾选，提交后从 `lastSeqRef` 续订 SSE 以接收自愈与 Post-Check 事件。
+   */
   const handleApproval = async (approved: boolean) => {
     if (!activeId) return;
     if (approved && !humanChecked) {
@@ -283,6 +305,7 @@ export default function WarRoomTab() {
     }
   };
 
+  /** 基于当前工单诊断结果起草 Postmortem Runbook 并打开审核发布飞轮弹窗。 */
   const handleDraftPostmortem = async () => {
     if (!activeId) return;
     setErrMsg(null);

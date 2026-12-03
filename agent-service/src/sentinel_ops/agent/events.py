@@ -1,4 +1,4 @@
-"""Durable SSE event log, incident metadata index, rate limiter, and Redis Stream async worker."""
+"""持久化 SSE 事件流水账、工单元数据索引、滑动窗限流器及 Redis Stream 异步任务分发器。"""
 from __future__ import annotations
 
 import asyncio
@@ -21,19 +21,22 @@ TERMINAL_EVENT_KINDS = frozenset({"WAITING_APPROVAL", "INCIDENT_COMPLETED", "INC
 
 
 def _utc_now() -> str:
+    """生成带毫秒精度的 UTC ISO-8601 时间戳字符串。"""
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 class SimpleRateLimiter:
-    """Thread-safe sliding-window rate limiter."""
+    """线程安全的滑动时间窗限流器，用于保护入队与 Webhook 接口。"""
 
     def __init__(self, max_requests: int = 30, window_seconds: float = 60.0):
+        """初始化时间窗长度及窗口内允许的最大请求数。"""
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self._lock = threading.Lock()
         self._hits: dict[str, deque[float]] = defaultdict(deque)
 
     def allow(self, key: str) -> bool:
+        """判断指定限流键是否仍在配额内，若放行则记录本次请求时间戳。"""
         now = time.monotonic()
         cutoff = now - self.window_seconds
         with self._lock:
@@ -47,26 +50,31 @@ class SimpleRateLimiter:
 
 
 class IncidentEventStore:
-    """Ordered per-incident event stream backed by Redis Stream or in-memory log."""
+    """按工单隔离的有序事件流存储，支持 Redis Stream 持久化与内存回退，以及同步/异步 SSE 唤醒。"""
 
     def __init__(self, redis_client: redis.Redis | None = None):
+        """绑定可选的 Redis 客户端及本地线程条件变量、异步 SSE 等待者注册表。"""
         self.redis = redis_client
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._mem_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        # 登记每个工单正在挂起等待 SSE 推送的 (事件循环, asyncio.Event) 对，支持工作线程跨线程唤醒
         self._async_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = defaultdict(set)
 
     def _notify_waiters(self, incident_id: str) -> None:
+        """唤醒阻塞在指定工单上的同步线程与异步 SSE 协程等待者。"""
         with self._cond:
             self._cond.notify_all()
             waiters = list(self._async_waiters.get(incident_id, ()))
         for loop, ev in waiters:
             try:
+                # Worker 线程通过 call_soon_threadsafe 安全通知 uvicorn 所在事件循环
                 loop.call_soon_threadsafe(ev.set)
             except RuntimeError:
                 pass
 
     def emit(self, incident_id: str, kind: str, data: dict[str, Any]) -> dict[str, Any]:
+        """为指定工单追加单调递增序号的事件记录，并立即触发等待中的 SSE 订阅者唤醒。"""
         ts = _utc_now()
         if self.redis is not None:
             seq = int(self.redis.incr(f"sentinel:events:seq:{incident_id}"))
@@ -100,6 +108,7 @@ class IncidentEventStore:
         return event
 
     def read_after(self, incident_id: str, after_id: int = 0) -> list[dict[str, Any]]:
+        """读取指定工单在 `after_id` 之后产生的所有有序事件（用于断点续传与增量拉取）。"""
         if self.redis is not None:
             raw_rows = self.redis.xrange(f"sentinel:events:{incident_id}", min="-", max="+")
             events: list[dict[str, Any]] = []
@@ -122,6 +131,7 @@ class IncidentEventStore:
             return [dict(ev) for ev in self._mem_events.get(incident_id, []) if ev["id"] > after_id]
 
     def wait_for_events(self, incident_id: str, after_id: int, timeout: float = 1.0) -> list[dict[str, Any]]:
+        """同步阻塞等待指定工单的新事件，超时后返回当前已有的增量事件。"""
         events = self.read_after(incident_id, after_id)
         if events:
             return events
@@ -132,7 +142,9 @@ class IncidentEventStore:
     async def wait_for_events_async(
         self, incident_id: str, after_id: int, timeout: float = 0.5
     ) -> list[dict[str, Any]]:
+        """异步等待指定工单的新事件，供 FastAPI SSE 流式响应低延迟推送。"""
         async def _read() -> list[dict[str, Any]]:
+            """在 Redis 模式下卸载到线程池读取，避免阻塞事件循环。"""
             if self.redis is not None:
                 return await asyncio.to_thread(self.read_after, incident_id, after_id)
             return self.read_after(incident_id, after_id)
@@ -147,7 +159,7 @@ class IncidentEventStore:
         with self._lock:
             self._async_waiters[incident_id].add(key)
         try:
-            # Close missed-wakeup race between initial read and registering waiter.
+            # 注册 waiter 后再二次读取，消除初次读取与注册之间的并发唤醒丢失窗口
             events = await _read()
             if events:
                 return events
@@ -166,9 +178,10 @@ class IncidentEventStore:
 
 
 class IncidentMetadataStore:
-    """Stores incident index, request_id idempotency, and summary status in Postgres or memory."""
+    """工单元数据索引、基于 `request_id` 的幂等防重与状态汇总存储（支持 PostgreSQL 或内存回退）。"""
 
     def __init__(self, postgres_dsn: str | None = None, *, pg_pool: ConnectionPool | None = None):
+        """初始化 PostgreSQL 连接信息（或内存索引），若启用 PG 则自动建表。"""
         self.postgres_dsn = postgres_dsn
         self.pg_pool = pg_pool
         self._lock = threading.Lock()
@@ -179,9 +192,11 @@ class IncidentMetadataStore:
 
     @property
     def _has_pg(self) -> bool:
+        """判断是否已启用 PostgreSQL 持久化存储。"""
         return bool(self.postgres_dsn or self.pg_pool)
 
     def ensure_schema(self) -> None:
+        """确保 PostgreSQL 中的 `incident_runs` 索引表已创建。"""
         if not self._has_pg:
             return
         with pg_connection(self.postgres_dsn, self.pg_pool) as conn:
@@ -212,6 +227,7 @@ class IncidentMetadataStore:
         severity: str,
         status: str = "QUEUED",
     ) -> tuple[dict[str, Any], bool]:
+        """按 `request_id` 执行幂等查重或写入新工单元数据，返回 `(记录字典, 是否命中幂等重放)`。"""
         if self._has_pg:
             with pg_connection(self.postgres_dsn, self.pg_pool) as conn:
                 with conn.cursor() as cur:
@@ -269,6 +285,7 @@ class IncidentMetadataStore:
         severity: str | None = None,
         fault_category: str | None = None,
     ) -> None:
+        """更新工单当前运行状态，并按需回填最终分诊严重度与故障分类。"""
         if self._has_pg:
             with pg_connection(self.postgres_dsn, self.pg_pool) as conn:
                 with conn.cursor() as cur:
@@ -296,6 +313,7 @@ class IncidentMetadataStore:
                 row["updated_at"] = _utc_now()
 
     def list_recent(self, limit: int = 30) -> list[dict[str, Any]]:
+        """按创建时间倒序查询最近的工单元数据列表。"""
         if self._has_pg:
             with pg_connection(self.postgres_dsn, self.pg_pool) as conn:
                 with conn.cursor() as cur:
@@ -317,6 +335,7 @@ class IncidentMetadataStore:
 
     @staticmethod
     def _row_to_dict(row: tuple) -> dict[str, Any]:
+        """将数据库查询元组转换为序列化友好的字典结构。"""
         return {
             "incident_id": row[0],
             "request_id": row[1],
@@ -331,7 +350,7 @@ class IncidentMetadataStore:
 
 
 class AsyncIncidentDispatcher:
-    """Dispatches queued IncidentInput jobs via Redis Stream (or memory queue) across concurrent workers."""
+    """基于 Redis Stream 消费组（或内存队列）的多 Worker 异步工单分发调度器。"""
 
     STREAM_KEY = "sentinel:incident_queue"
     GROUP_NAME = "sentinel-workers"
@@ -346,6 +365,7 @@ class AsyncIncidentDispatcher:
         *,
         max_workers: int = 2,
     ):
+        """绑定工单执行回调、事件/元数据存储及并发 Worker 线程数。"""
         self.handler = handler
         self.event_store = event_store
         self.metadata_store = metadata_store
@@ -356,6 +376,7 @@ class AsyncIncidentDispatcher:
         self._threads: list[threading.Thread] = []
 
     def start(self) -> None:
+        """初始化 Redis Stream 消费组（如启用）并启动指定数量的后台 Worker 线程。"""
         if self._threads:
             return
         if self.redis is not None:
@@ -377,12 +398,14 @@ class AsyncIncidentDispatcher:
             self._threads.append(t)
 
     def stop(self) -> None:
+        """通知全部 Worker 线程退出并等待其完成当前消费循环。"""
         self._stop_event.set()
         for t in self._threads:
             t.join(timeout=3.0)
         self._threads.clear()
 
     def enqueue(self, inp: IncidentInput) -> None:
+        """发射 `INCIDENT_QUEUED` 事件并将序列化工单投入 Redis Stream 或本地内存队列。"""
         payload_json = inp.model_dump_json()
         self.event_store.emit(
             inp.incident_id,
@@ -395,6 +418,7 @@ class AsyncIncidentDispatcher:
             self._mem_queue.put(payload_json)
 
     def _run_loop(self, consumer_name: str = CONSUMER_NAME) -> None:
+        """单个 Worker 消费线程的主循环：持续拉取工单任务并在处理完毕后执行 XACK。"""
         while not self._stop_event.is_set():
             if self.redis is not None:
                 try:
@@ -428,6 +452,7 @@ class AsyncIncidentDispatcher:
                     self._mem_queue.task_done()
 
     def _process_payload(self, payload_json: str) -> None:
+        """反序列化工单输入并调用处理回调；发生未捕获异常时将状态标记为 FAILED 并推送失败事件。"""
         inp = IncidentInput.model_validate_json(payload_json)
         try:
             self.handler(inp)

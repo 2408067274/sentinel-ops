@@ -1,4 +1,4 @@
-"""Least-privilege MCP Tool Bridge exposing scoped read-only tools to investigators."""
+"""遵循最小权限原则的 MCP 工具桥接器，按调查员角色隔离暴露只读 MCP 工具。"""
 from __future__ import annotations
 
 from time import perf_counter
@@ -17,12 +17,14 @@ INVESTIGATOR_SERVER_SCOPES: dict[InvestigatorRole, tuple[str, ...]] = {
 
 
 class MCPBridge:
-    """Bridges LangGraph nodes to MCP JSON-RPC 2.0 servers with role-based scoping."""
+    """将 LangGraph 节点桥接到基于 JSON-RPC 2.0 的 MCP Server，并强制执行角色作用域隔离。"""
 
     def __init__(self, registry: dict[str, MCPServer]):
+        """绑定已注册的 MCP Server 实例映射表。"""
         self.registry = registry
 
     def list_openai_tools(self, role: InvestigatorRole) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str]]]:
+        """根据调查员角色导出 OpenAI Function Calling 工具定义与函数名反查表。"""
         allowed_servers = INVESTIGATOR_SERVER_SCOPES[role]
         openai_tools: list[dict[str, Any]] = []
         fn_map: dict[str, tuple[str, str]] = {}
@@ -49,6 +51,7 @@ class MCPBridge:
         return openai_tools, fn_map
 
     def call_tool(self, server_name: str, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any], int]:
+        """调用指定 MCP Server 工具并记录 LangSmith Tool Span，返回 `(是否成功, 结构化结果, 耗时毫秒)`。"""
         with langsmith_span(
             f"mcp.{server_name}.{tool_name}",
             run_type="tool",

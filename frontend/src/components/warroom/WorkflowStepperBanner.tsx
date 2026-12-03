@@ -2,6 +2,7 @@ import { AlertTriangle, ArrowRight, Check, Radio, RotateCcw, Sparkles, X } from 
 import type { AutoTriageStatus } from '../../types';
 import type { FlowStep } from './constants';
 
+/** WorkflowStepperBanner 组件入参。 */
 interface WorkflowStepperBannerProps {
   flowSteps: FlowStep[];
   autoTriage: AutoTriageStatus | null;
@@ -15,6 +16,9 @@ interface WorkflowStepperBannerProps {
   onDismissErr: () => void;
 }
 
+/**
+ * 作战室顶部闭环流程条与操作横幅：展示四阶段排障进度、自动巡检开关、复位/一键演练按钮及全局提示条。
+ */
 export default function WorkflowStepperBanner({
   flowSteps,
   autoTriage,

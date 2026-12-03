@@ -1,4 +1,4 @@
-"""FastAPI MCP Gateway, Redis Stream Async Queue, SSE Events & Multi-Agent Incident API."""
+"""SentinelOps FastAPI 网关：集成 MCP JSON-RPC 转发、Redis Stream 异步队列、SSE 实时流及多智能体运维接口。"""
 from __future__ import annotations
 
 import asyncio
@@ -44,10 +44,14 @@ from .tracing import configure_langsmith, langsmith_status
 
 
 class EnqueueIncidentRequest(IncidentInput):
+    """异步入队工单请求体，扩展可选 `request_id` 用于幂等防重。"""
+
     request_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class ChaosInjectBody(BaseModel):
+    """混沌故障注入代理接口的请求参数模型。"""
+
     model_config = ConfigDict(extra="forbid")
     durationSeconds: int = Field(default=60, ge=5, le=300)
     timeoutMs: int = Field(default=50, ge=10, le=5000)
@@ -56,6 +60,8 @@ class ChaosInjectBody(BaseModel):
 
 
 class KnowledgeSearchBody(BaseModel):
+    """Runbook 混合知识检索接口的请求参数模型。"""
+
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=400)
     top_k: int = Field(default=3, ge=1, le=8)
@@ -64,16 +70,22 @@ class KnowledgeSearchBody(BaseModel):
 
 
 class AutoTriageToggleBody(BaseModel):
+    """自动巡检监听器（Auto-Triage）开关请求体。"""
+
     model_config = ConfigDict(extra="forbid")
     enabled: bool
 
 
 class PostmortemDraftBody(BaseModel):
+    """复盘 Runbook 草稿合成请求体，支持开关大模型润色。"""
+
     model_config = ConfigDict(extra="forbid")
     use_llm: bool = True
 
 
 class PublishRunbookBody(BaseModel):
+    """人工审核后热发布（Upsert）Runbook 文档的请求体。"""
+
     model_config = ConfigDict(extra="forbid")
     doc_id: str = Field(min_length=3, max_length=120, pattern=r"^[a-z0-9][a-z0-9\-_]{2,119}$")
     category: str = Field(min_length=1, max_length=64)
@@ -90,6 +102,7 @@ class PublishRunbookBody(BaseModel):
 
 
 def _enqueue_incident_core(app_state: Any, inp: IncidentInput, request_id: str | None) -> dict[str, Any]:
+    """幂等校验并写入工单元数据后将工单推入异步队列，命中 `request_id` 时直接返回重放结果。"""
     row, replayed = app_state.metadata_store.create_or_get_by_request_id(
         incident_id=inp.incident_id,
         request_id=request_id,
@@ -109,11 +122,14 @@ def _enqueue_incident_core(app_state: Any, inp: IncidentInput, request_id: str |
 
 
 def _fire_background_traffic(target_url: str, fault_id: str, duration_s: float = 6.0) -> None:
+    """故障注入后在后台并发向目标服务发送模拟业务流量，促使异常指标与日志快速显现。"""
     def _run() -> None:
+        """启动 4 并发压测线程并在到期后自动退出。"""
         base = target_url.rstrip("/")
         deadline = time.monotonic() + duration_s
 
         def _hit() -> None:
+            """按故障类型向目标订单服务发起对应端点请求。"""
             with httpx.Client(timeout=4.0, trust_env=False) as client:
                 while time.monotonic() < deadline:
                     try:
@@ -147,12 +163,14 @@ def create_app(
     enable_auto_watcher: bool | None = None,
     worker_concurrency: int | None = None,
 ) -> FastAPI:
+    """FastAPI 应用工厂：组装 PG 双连接池、MCP 注册表、LangGraph 运行时、异步队列、巡检器与全量路由。"""
     cfg = settings or Settings()
     pg_cp_enabled = enable_pgvector if use_postgres_checkpointer is None else use_postgres_checkpointer
     redis_enabled = pg_cp_enabled if enable_redis_queue is None else enable_redis_queue
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        """管理连接池、Runbook 向量索引、异步消费线程及自动巡检器的启动与优雅停机。"""
         dsn_override = "__DEFAULT__" if enable_pgvector else None
         redis_client = (
             redis_lib.Redis(host=cfg.redis_host, port=cfg.redis_port, socket_timeout=3.0, decode_responses=True)
@@ -163,6 +181,8 @@ def create_app(
         llm = LLMGateway(cfg, transport=llm_transport)
 
         with ExitStack() as stack:
+            # 双连接池隔离：pg_pool 使用默认 tuple 行工厂并注册 pgvector，服务业务查询与向量检索；
+            # cp_pool 启用 dict_row 且禁用服务端 prepare，专供 LangGraph PostgresSaver 持久化状态检查点。
             pg_pool = (
                 stack.enter_context(
                     create_pg_pool(
@@ -278,36 +298,44 @@ def create_app(
 
     @app.exception_handler(AgentGuardrailError)
     async def guardrail_error_handler(_request: Request, exc: AgentGuardrailError):
+        """将多智能体护栏校验异常映射为 HTTP 422 响应。"""
         return JSONResponse(status_code=422, content={"error": exc.code, "message": exc.message})
 
     @app.exception_handler(LLMError)
     async def llm_error_handler(_request: Request, exc: LLMError):
+        """将大模型网关异常按其携带状态码（502/503/504）转换为 JSON 响应。"""
         return JSONResponse(status_code=exc.status, content={"error": exc.code})
 
     @app.exception_handler(IncidentConflictError)
     async def conflict_handler(_request: Request, exc: IncidentConflictError):
+        """将工单状态冲突异常映射为 HTTP 409 响应。"""
         return JSONResponse(status_code=409, content={"error": exc.code})
 
     @app.exception_handler(IncidentNotFoundError)
     async def not_found_handler(_request: Request, _exc: IncidentNotFoundError):
+        """将工单不存在异常映射为 HTTP 404 响应。"""
         return JSONResponse(status_code=404, content={"error": "INCIDENT_NOT_FOUND"})
 
     def _check_token(provided: str) -> None:
+        """使用恒定时间比对校验内部服务访问令牌，防止时序侧信道泄露。"""
         expected = cfg.internal_token.get_secret_value()
         if not expected or not secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
             raise HTTPException(status_code=401, detail="UNAUTHORIZED")
 
     def authorize_internal(x_internal_token: str = Header(default="")) -> None:
+        """校验常规 HTTP 请求头中的 `X-Internal-Token` 鉴权依赖。"""
         _check_token(x_internal_token)
 
     def authorize_sse(
         x_internal_token: str = Header(default=""),
         token: str = Query(default=""),
     ) -> None:
+        """兼容浏览器 EventSource 与 Webhook URL Query 传参的令牌鉴权依赖。"""
         _check_token(x_internal_token or token)
 
     @app.get("/health")
     def health(request: Request):
+        """健康检查接口：返回已加载的 MCP Server 列表、连接池状态、并发度与 LangSmith 状态。"""
         return {
             "status": "ok",
             "mcp_servers": sorted(request.app.state.mcp_registry.keys()),
@@ -318,6 +346,7 @@ def create_app(
 
     @app.get("/mcp/servers", dependencies=[Depends(authorize_internal)])
     def list_servers(request: Request):
+        """列出全部已注册 MCP Server 的读写属性及暴露的工具名称清单。"""
         return {
             "servers": [
                 {"name": name, "read_only": srv.read_only, "tools": [t.name for t in srv._tools.values()]}
@@ -327,6 +356,7 @@ def create_app(
 
     @app.post("/mcp/{server_name}", dependencies=[Depends(authorize_internal)])
     async def call_mcp(server_name: str, request: Request):
+        """统一 MCP JSON-RPC 2.0 HTTP 代理入口，转发请求至指定 MCP Server。"""
         server = request.app.state.mcp_registry.get(server_name)
         if server is None:
             raise HTTPException(status_code=404, detail=f"Unknown MCP server: {server_name}")
@@ -341,14 +371,17 @@ def create_app(
 
     @app.get("/incidents", dependencies=[Depends(authorize_internal)])
     def list_incidents(request: Request, limit: int = Query(default=30, ge=1, le=100)):
+        """查询最近创建的工单元数据摘要列表。"""
         return {"incidents": request.app.state.metadata_store.list_recent(limit=limit)}
 
     @app.post("/incidents/start", dependencies=[Depends(authorize_internal)])
     def start_incident(body: IncidentInput, request: Request):
+        """同步触发工单排障流程并直接返回最新状态快照（用于同步评测或调试）。"""
         return request.app.state.incident_runtime.start_incident(body)
 
     @app.post("/incidents/enqueue", status_code=202, dependencies=[Depends(authorize_internal)])
     def enqueue_incident(body: EnqueueIncidentRequest, request: Request):
+        """受限流保护的异步工单入队接口，支持 `request_id` 幂等重放，返回 HTTP 202。"""
         if not request.app.state.rate_limiter.allow("enqueue"):
             raise HTTPException(status_code=429, detail="RATE_LIMIT_EXCEEDED")
 
@@ -357,6 +390,7 @@ def create_app(
 
     @app.post("/webhooks/alertmanager", dependencies=[Depends(authorize_sse)])
     async def alertmanager_webhook(request: Request):
+        """接收 Prometheus Alertmanager v4 Webhook 推送，解析 firing 告警后幂等入队。"""
         try:
             payload = await request.json()
         except ValueError:
@@ -379,10 +413,12 @@ def create_app(
 
     @app.get("/auto-triage/status", dependencies=[Depends(authorize_internal)])
     def auto_triage_status(request: Request):
+        """获取后台自动巡检监听器（AutoTriageWatcher）的当前运行与抑制状态。"""
         return request.app.state.auto_watcher.status()
 
     @app.post("/auto-triage/toggle", dependencies=[Depends(authorize_internal)])
     def auto_triage_toggle(body: AutoTriageToggleBody, request: Request):
+        """动态开启或暂停后台自动巡检监听器。"""
         return request.app.state.auto_watcher.set_enabled(body.enabled)
 
     @app.get("/incidents/{incident_id}/events", dependencies=[Depends(authorize_sse)])
@@ -393,6 +429,7 @@ def create_app(
         follow: bool = Query(default=False),
         last_event_id: str | None = Header(default=None),
     ):
+        """基于 SSE 实时推送指定工单的执行轨迹事件，支持 `Last-Event-ID` 与 `after` 游标断点续传。"""
         cursor = after
         if last_event_id is not None and last_event_id.strip().isdigit():
             cursor = max(cursor, int(last_event_id.strip()))
@@ -400,6 +437,7 @@ def create_app(
         store: IncidentEventStore = request.app.state.event_store
 
         async def event_stream():
+            """异步生成器：低延迟等待增量事件并输出标准 SSE 帧，遇终态事件自动收口（除非 `follow=True`）。"""
             nonlocal cursor
             idle_polls = 0
             max_idle_polls = 40
@@ -428,6 +466,7 @@ def create_app(
 
     @app.get("/incidents/{incident_id}", dependencies=[Depends(authorize_internal)])
     def get_incident(incident_id: str, request: Request):
+        """获取单个工单的完整状态快照（含调查摘要、证据、裁决、审批及复检结果）。"""
         result = request.app.state.incident_runtime.get_incident(incident_id)
         if result is None:
             raise IncidentNotFoundError(incident_id)
@@ -435,10 +474,12 @@ def create_app(
 
     @app.post("/incidents/{incident_id}/approve", dependencies=[Depends(authorize_internal)])
     def approve_incident(incident_id: str, body: ApprovalDecision, request: Request):
+        """提交 HITL 人工审批决策（批准或拒绝），唤醒挂起中的 LangGraph 线程继续执行。"""
         return request.app.state.incident_runtime.approve_incident(incident_id, body)
 
     @app.get("/telemetry/live", dependencies=[Depends(authorize_internal)])
     def live_telemetry(request: Request):
+        """实时聚合目标服务的健康指标、告警列表、运行时配置与 PostgreSQL 锁状态，供作战室仪表盘展示。"""
         bridge: MCPBridge = request.app.state.bridge
         _, metrics_res, _ = bridge.call_tool("metrics-mcp", "get_service_health_metrics", {"service": "order-service"})
         _, alerts_res, _ = bridge.call_tool("metrics-mcp", "list_firing_alerts", {})
@@ -457,6 +498,7 @@ def create_app(
 
     @app.post("/chaos/inject/{fault_id}", dependencies=[Depends(authorize_internal)])
     def proxy_chaos_inject(fault_id: str, request: Request, body: ChaosInjectBody | None = None):
+        """向目标 Java 服务注入单故障或复合故障（如 F10），重置自动巡检冷却并按需发起背景流量。"""
         req_body = body or ChaosInjectBody()
         normalized = fault_id.upper()
         sub_faults = ("F02", "F04") if normalized == "F10" else (normalized,)
@@ -492,6 +534,7 @@ def create_app(
 
     @app.post("/chaos/reset", dependencies=[Depends(authorize_internal)])
     def proxy_chaos_reset(request: Request):
+        """清除目标 Java 服务的全部混沌故障状态并重置自动巡检冷却期。"""
         with httpx.Client(timeout=5.0, trust_env=False) as client:
             resp = client.post(
                 f"{cfg.target_service_url.rstrip('/')}/chaos/reset",
@@ -505,6 +548,7 @@ def create_app(
 
     @app.post("/knowledge/search", dependencies=[Depends(authorize_internal)])
     def knowledge_search(body: KnowledgeSearchBody, request: Request):
+        """调用 `runbook-rag-mcp` 执行 Runbook 混合知识检索并返回命中列表与耗时。"""
         ok, res, elapsed_ms = request.app.state.bridge.call_tool(
             "runbook-rag-mcp",
             "search_runbooks",
@@ -516,6 +560,7 @@ def create_app(
 
     @app.get("/knowledge/runbooks", dependencies=[Depends(authorize_internal)])
     def list_knowledge_runbooks(request: Request):
+        """列出当前知识库中的全部 Runbook 文档及内置/复盘沉淀分类统计。"""
         docs = request.app.state.runbook_store.list_documents()
         builtin_count = sum(1 for d in docs if d["source"] == "builtin")
         return {
@@ -531,6 +576,7 @@ def create_app(
         request: Request,
         body: PostmortemDraftBody | None = None,
     ):
+        """基于已裁决工单的取证快照合成复盘 Runbook 草稿，供人工审阅修改后发布。"""
         snapshot = request.app.state.incident_runtime.get_incident(incident_id)
         if snapshot is None:
             raise IncidentNotFoundError(incident_id)
@@ -541,6 +587,7 @@ def create_app(
 
     @app.post("/knowledge/runbooks", dependencies=[Depends(authorize_internal)])
     def publish_knowledge_runbook(body: PublishRunbookBody, request: Request):
+        """校验受控动作白名单后热更新 Runbook 知识库（pgvector + BM25），并记录发布审计日志。"""
         invalid_actions = [a for a in body.safe_actions if a not in ALLOWED_RUNBOOK_SAFE_ACTIONS]
         if invalid_actions:
             raise HTTPException(status_code=400, detail=f"UNSUPPORTED_SAFE_ACTIONS:{','.join(invalid_actions)}")
@@ -581,6 +628,7 @@ def create_app(
 
     @app.delete("/knowledge/runbooks/{doc_id}", dependencies=[Depends(authorize_internal)])
     def delete_knowledge_runbook(doc_id: str, request: Request):
+        """删除非内置的复盘沉淀 Runbook 文档，保护基础内置知识不被误删。"""
         outcome = request.app.state.runbook_store.delete_document(doc_id)
         if outcome == "builtin_protected":
             raise HTTPException(status_code=400, detail="BUILTIN_RUNBOOK_PROTECTED")
@@ -600,6 +648,7 @@ def create_app(
         outcome: str | None = Query(default=None, max_length=32),
         incident_id: str | None = Query(default=None, max_length=64),
     ):
+        """按动作、结果与工单号过滤查询 `incident_audit_logs` 审计流水及全局聚合统计。"""
         empty_summary = {"total": 0, "failed_or_denied": 0, "executed": 0, "published": 0}
         if request.app.state.pg_pool is None:
             return {"logs": [], "total": 0, "summary": empty_summary, "source": "unavailable"}
@@ -664,6 +713,7 @@ def create_app(
 
     @app.get("/benchmarks/summary", dependencies=[Depends(authorize_internal)])
     def benchmarks_summary():
+        """汇总读取 `verification/` 目录下的检索与多智能体评测 JSON 报告。"""
         ver_dir = Path(cfg.repo_root) / "verification"
         reports: dict[str, object] = {}
         for name in (

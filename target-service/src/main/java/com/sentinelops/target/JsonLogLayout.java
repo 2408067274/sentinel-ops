@@ -10,10 +10,21 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+/**
+ * 自定义 Logback 单行 JSON 日志布局器，输出时间戳、级别、记录器、线程名、MDC {@code traceId}
+ * 及包含异常堆栈的消息正文，供 Promtail/Loki 等日志管道结构化采集。
+ */
 public class JsonLogLayout extends LayoutBase<ILoggingEvent> {
 
+    /** 线程安全的 Jackson 序列化器实例。 */
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
+    /**
+     * 将单条 Logback 日志事件格式化为带换行符的 JSON 行。
+     *
+     * @param event Logback 日志事件
+     * @return 单行 JSON 字符串
+     */
     @Override
     public String doLayout(ILoggingEvent event) {
         Map<String, Object> record = new LinkedHashMap<>();
@@ -31,6 +42,7 @@ public class JsonLogLayout extends LayoutBase<ILoggingEvent> {
         try {
             return MAPPER.writeValueAsString(record) + System.lineSeparator();
         } catch (JsonProcessingException e) {
+            // 序列化异常时回退为固定结构 JSON，避免日志组件抛出异常影响业务输出
             return "{\"ts\":\"" + Instant.now() + "\",\"level\":\"ERROR\",\"msg\":\"json-log-serialization-error\"}"
                     + System.lineSeparator();
         }

@@ -3,6 +3,7 @@ import { RefreshCw, Search, ShieldAlert } from 'lucide-react';
 import { fetchAuditLogs } from '../api/client';
 import type { AuditLogEntry, AuditLogsSummary } from '../types';
 
+/** 审计过滤下拉框支持的高危/知识动作选项。 */
 const ACTION_OPTIONS = [
   { value: '', label: '全部动作 (All)' },
   { value: 'terminate_blocking_pg_backend', label: 'terminate_blocking_pg_backend' },
@@ -11,6 +12,7 @@ const ACTION_OPTIONS = [
   { value: 'publish_postmortem_runbook', label: 'publish_postmortem_runbook' },
 ];
 
+/** 审计过滤下拉框支持的执行结果状态选项。 */
 const OUTCOME_OPTIONS = [
   { value: '', label: '全部状态 (All)' },
   { value: 'EXECUTED', label: 'EXECUTED' },
@@ -21,6 +23,7 @@ const OUTCOME_OPTIONS = [
   { value: 'NOT_FOUND', label: 'NOT_FOUND' },
 ];
 
+/** 根据审计结果状态返回对应的徽章边框与配色样式。 */
 function outcomeBadgeClass(outcome: string): string {
   switch (outcome.toUpperCase()) {
     case 'EXECUTED':
@@ -36,6 +39,9 @@ function outcomeBadgeClass(outcome: string): string {
   }
 }
 
+/**
+ * 安全审计与合规中心标签页：实时检索并展示 PostgreSQL `incident_audit_logs` 留痕记录。
+ */
 export default function AuditLogTab() {
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [summary, setSummary] = useState<AuditLogsSummary>({
@@ -52,6 +58,7 @@ export default function AuditLogTab() {
   const [outcomeFilter, setOutcomeFilter] = useState<string>('');
   const [incidentFilter, setIncidentFilter] = useState<string>('');
 
+  /** 按当前过滤条件拉取审计日志列表及统计摘要。 */
   const loadLogs = useCallback(async () => {
     setLoading(true);
     setError(null);

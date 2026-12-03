@@ -1,6 +1,7 @@
 import type { IncidentDetail } from '../../types';
 import { formatNodeLabel, statusLabel } from './constants';
 
+/** 单个 Agent 节点的 Token 消耗明细行。 */
 export interface TokenCallRow {
   node: string;
   label: string;
@@ -9,6 +10,7 @@ export interface TokenCallRow {
   total_tokens: number;
 }
 
+/** 单次工单排查的模型调用总次数、Token 合计与估算美元费用。 */
 export interface TokenUsageSummary {
   rows: TokenCallRow[];
   totalCalls: number;
@@ -18,6 +20,9 @@ export interface TokenUsageSummary {
   estimatedCostUsd: number;
 }
 
+/**
+ * 汇总工单各 LangGraph 节点的模型 Token 消耗，并按 DeepSeek/OpenAI 兼容单价估算总费用。
+ */
 export function summarizeTokenUsage(tokenUsage: Array<Record<string, unknown>> | undefined): TokenUsageSummary {
   const rows: TokenCallRow[] = [];
   let promptTokens = 0;
@@ -54,6 +59,9 @@ export function summarizeTokenUsage(tokenUsage: Array<Record<string, unknown>> |
   };
 }
 
+/**
+ * 将工单裁决、取证汇总、自愈复检与 Token 成本序列化为标准 Markdown 故障复盘报告。
+ */
 export function buildIncidentMarkdownReport(detail: IncidentDetail): string {
   const lines: string[] = [];
   const verdict = detail.verdict;

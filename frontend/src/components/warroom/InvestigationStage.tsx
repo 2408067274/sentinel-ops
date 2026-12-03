@@ -19,6 +19,7 @@ import ExecutionTimeline from './ExecutionTimeline';
 import { INVESTIGATOR_LABELS, statusBadgeClass, statusLabel } from './constants';
 import { buildIncidentMarkdownReport, summarizeTokenUsage } from './reportExport';
 
+/** InvestigationStage 组件入参。 */
 interface InvestigationStageProps {
   activeId: string | null;
   detail: IncidentDetail | null;
@@ -40,6 +41,10 @@ interface InvestigationStageProps {
   draftingPostmortem?: boolean;
 }
 
+/**
+ * 作战室右侧主舞台：整合 HITL 人工审批门禁、Post-Check 恢复复检卡片、Root Cause Judge 裁决与证据链、
+ * Markdown 报告导出、Token 成本明细及底部 SSE 执行时间线。
+ */
 export default function InvestigationStage({
   activeId,
   detail,
@@ -64,6 +69,7 @@ export default function InvestigationStage({
 
   const tokenSummary = detail ? summarizeTokenUsage(detail.token_usage) : null;
 
+  /** 生成当前工单完整复盘 Markdown 并写入剪贴板。 */
   const handleCopyMarkdown = async () => {
     if (!detail) return;
     const md = buildIncidentMarkdownReport(detail);
@@ -76,6 +82,7 @@ export default function InvestigationStage({
     }
   };
 
+  /** 生成当前工单复盘 Markdown 并触发浏览器本地 `.md` 文件下载。 */
   const handleDownloadMarkdown = () => {
     if (!detail) return;
     const md = buildIncidentMarkdownReport(detail);

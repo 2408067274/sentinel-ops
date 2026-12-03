@@ -1,4 +1,4 @@
-"""Shared PostgreSQL connection pool helpers for SentinelOps."""
+"""SentinelOps 共享 PostgreSQL 连接池与连接上下文辅助工具。"""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
@@ -19,9 +19,14 @@ def create_pg_pool(
     dict_rows: bool = False,
     register_pgvector: bool = False,
 ) -> ConnectionPool:
-    """Create an open psycopg_pool.ConnectionPool configured for SentinelOps."""
+    """创建并打开适用于 SentinelOps 的 `psycopg_pool.ConnectionPool` 连接池。
+
+    当 `dict_rows=True` 时开启 `dict_row` 并关闭预编译语句（专供 LangGraph PostgresSaver 使用）；
+    当 `register_pgvector=True` 时自动在建连阶段注册 pgvector 向量类型。
+    """
     conn_kwargs: dict[str, Any] = {"autocommit": True, "connect_timeout": 5}
     if dict_rows:
+        # LangGraph PostgresSaver 要求 dict_row 行工厂，且关闭服务端 prepare 以避免连接池复用冲突
         conn_kwargs["prepare_threshold"] = 0
         conn_kwargs["row_factory"] = dict_row
 
@@ -29,10 +34,11 @@ def create_pg_pool(
     if register_pgvector:
 
         def _configure_vector(conn: psycopg.Connection[Any]) -> None:
+            """在新连接建立时尝试注册 pgvector 类型适配器。"""
             try:
                 register_vector(conn)
             except Exception:
-                # Extension may not be created until ensure_schema runs on a fresh DB.
+                # 全新数据库尚未执行 ensure_schema 创建 vector 扩展时允许静默跳过
                 pass
 
         configure = _configure_vector
@@ -54,7 +60,7 @@ def pg_connection(
     *,
     register_pgvector: bool = False,
 ) -> Iterator[psycopg.Connection[Any]]:
-    """Borrow a connection from pool when available, or open a short-lived fallback connection."""
+    """优先从连接池借用连接，若无连接池则基于 DSN 创建短生命周期直连。"""
     if pool is not None:
         with pool.connection() as conn:
             yield conn

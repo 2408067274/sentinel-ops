@@ -2,10 +2,14 @@ import { Activity, CheckCircle2, Clock, ShieldCheck, Target, Wrench, XCircle } f
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { AgentEvalReport } from '../../types';
 
+/** AgentEvalPanel 组件入参。 */
 interface Props {
   report?: AgentEvalReport;
 }
 
+/**
+ * Agent 8 场景端到端评测面板：展示 RCA 准确率、动作合规率、证据接地率、恢复率与耗时/Token 分布图。
+ */
 export default function AgentEvalPanel({ report }: Props) {
   if (!report) {
     return (

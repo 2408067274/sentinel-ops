@@ -3,14 +3,17 @@ import { Award, Clock, Cpu, Database, Flame, Layers, Sparkles, Target } from 'lu
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { RetrievalReport } from '../../types';
 
+/** RetrievalBenchmarkPanel 组件入参。 */
 interface Props {
   hardReport?: RetrievalReport;
   bgeReport?: RetrievalReport;
   offlineReport?: RetrievalReport;
 }
 
+/** 检索评测数据集切换标识（困难集 / 标准 BGE-M3 / 离线基线）。 */
 type SourceKey = 'hard' | 'bge' | 'offline';
 
+/** 困难压力集查询难度分类的中文展示标签映射。 */
 const CATEGORY_LABELS: Record<string, string> = {
   colloquial_paraphrase: '口语无术语转述 (Colloquial)',
   cross_lingual: '跨语言双语查询 (Cross-Lingual)',
@@ -18,6 +21,9 @@ const CATEGORY_LABELS: Record<string, string> = {
   exact_technical: '精确报错与配置符 (Exact Term)',
 };
 
+/**
+ * RAG 检索评测面板：对比 BM25、pgvector、RRF 与 Hybrid Rerank 的 Recall@1/MRR@5/nDCG@5 及难度分类拆解。
+ */
 export default function RetrievalBenchmarkPanel({ hardReport, bgeReport, offlineReport }: Props) {
   const [selectedSource, setSelectedSource] = useState<SourceKey | null>(null);
 

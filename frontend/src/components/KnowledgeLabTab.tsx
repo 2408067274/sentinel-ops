@@ -3,6 +3,7 @@ import { BookOpen, Cpu, Database, Layers, RefreshCw, Search, ShieldCheck, Sparkl
 import { deleteKnowledgeRunbook, listKnowledgeRunbooks, searchKnowledge } from '../api/client';
 import type { KnowledgeSearchResponse, RunbookListResponse } from '../types';
 
+/** 支持切换对比的 RAG 检索与重排模式选项。 */
 const MODES: Array<{ value: string; label: string }> = [
   { value: 'hybrid_rerank', label: 'Hybrid + Rerank' },
   { value: 'hybrid_rrf', label: 'Hybrid RRF' },
@@ -10,6 +11,7 @@ const MODES: Array<{ value: string; label: string }> = [
   { value: 'bm25', label: 'BM25 Lexical' },
 ];
 
+/** 预设典型故障查询示例，用于快速对比不同检索模式的排序表现。 */
 const QUICK_QUERIES = [
   {
     label: 'F02 行锁 & Hikari 超时',
@@ -29,6 +31,9 @@ const QUICK_QUERIES = [
   },
 ];
 
+/**
+ * Runbook Hybrid RAG 实验室标签页：提供检索模式对比、打分拆解展示及复盘沉淀语料管理。
+ */
 export default function KnowledgeLabTab() {
   const [query, setQuery] = useState(QUICK_QUERIES[0].query);
   const [mode, setMode] = useState<string>('hybrid_rerank');
@@ -39,6 +44,7 @@ export default function KnowledgeLabTab() {
   const [corpusSummary, setCorpusSummary] = useState<RunbookListResponse | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  /** 拉取基线与复盘沉淀 Runbook 语料统计元数据。 */
   const loadCorpus = async () => {
     try {
       const data = await listKnowledgeRunbooks();
@@ -52,6 +58,7 @@ export default function KnowledgeLabTab() {
     loadCorpus();
   }, []);
 
+  /** 删除指定复盘沉淀 Runbook 并刷新语料列表。 */
   const handleDeletePostmortem = async (docId: string) => {
     setErr(null);
     setDeletingId(docId);
@@ -65,6 +72,7 @@ export default function KnowledgeLabTab() {
     }
   };
 
+  /** 按选定检索模式与 Top-K 执行 Runbook 检索。 */
   const handleSearch = async (overrideQuery?: string) => {
     const q = (overrideQuery ?? query).trim();
     if (!q) return;

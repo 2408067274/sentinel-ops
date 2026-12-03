@@ -3,15 +3,22 @@ import { BookPlus, CheckCircle2, Sparkles, X } from 'lucide-react';
 import { publishKnowledgeRunbook } from '../../api/client';
 import type { PostmortemDraft, PublishRunbookResponse } from '../../types';
 
+/** PostmortemModal 组件入参。 */
 interface Props {
   draft: PostmortemDraft | null;
   onClose: () => void;
   onPublished?: (res: PublishRunbookResponse) => void;
 }
 
+/** 复盘 Runbook 归档可选分类。 */
 const CATEGORIES = ['database', 'cache', 'application', 'config_change', 'jvm', 'security', 'network', 'triage'];
+/** 允许关联到 Runbook 的白名单自愈动作枚举。 */
 const WHITELIST_ACTIONS = ['terminate_blocking_pg_backend', 'reset_target_faults', 'flush_product_cache'];
 
+/**
+ * Postmortem Flywheel 审核发布弹窗：
+ * 允许 SRE 编辑 AI 起草的症状、根因信号、处置步骤与白名单动作，并在人工勾选审校后热写入 BM25 与 pgvector 知识库。
+ */
 export default function PostmortemModal({ draft, onClose, onPublished }: Props) {
   const [docId, setDocId] = useState('');
   const [category, setCategory] = useState('database');
@@ -56,22 +63,26 @@ export default function PostmortemModal({ draft, onClose, onPublished }: Props) 
 
   if (!draft) return null;
 
+  /** 按行拆分为非空字符串数组。 */
   const parseLines = (text: string) =>
     text
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
 
+  /** 按中英文逗号或换行拆分 BM25 关键词列表。 */
   const parseKeywords = (text: string) =>
     text
       .split(/[,，\r\n]+/)
       .map((s) => s.trim())
       .filter(Boolean);
 
+  /** 切换单个白名单自愈动作的选中状态。 */
   const toggleAction = (action: string) => {
     setSafeActions((prev) => (prev.includes(action) ? prev.filter((a) => a !== action) : [...prev, action]));
   };
 
+  /** 校验审校勾选与必填字段后，发布复盘 Runbook 至后端知识库并回调 `onPublished`。 */
   const handlePublish = async () => {
     setErr(null);
     if (!confirmed) {

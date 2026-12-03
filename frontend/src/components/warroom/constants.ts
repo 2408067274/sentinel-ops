@@ -1,3 +1,4 @@
+/** 顶部排障闭环进度条单步模型。 */
 export interface FlowStep {
   num: number;
   title: string;
@@ -5,6 +6,7 @@ export interface FlowStep {
   state: 'done' | 'active' | 'failed' | 'pending';
 }
 
+/** 故障靶场注入矩阵按钮配置（覆盖 F01–F11 单一与组合混沌场景）。 */
 export const FAULT_BUTTONS = [
   { id: 'F02', label: '行锁耗尽池' },
   { id: 'F01', label: '慢 SQL 扫描' },
@@ -16,6 +18,7 @@ export const FAULT_BUTTONS = [
   { id: 'F10', label: '组合故障 (F02+F04)' },
 ];
 
+/** 手动排障表单预设故障工单模板。 */
 export const PRESET_INCIDENTS = [
   {
     label: 'F02 下单 500 超时',
@@ -39,6 +42,7 @@ export const PRESET_INCIDENTS = [
   },
 ];
 
+/** SSE 事件类型 `kind` 到中文时间线标题的映射表。 */
 export const EVENT_KIND_LABELS: Record<string, string> = {
   INCIDENT_QUEUED: '事件已入队排队',
   INCIDENT_STARTED: '排查任务已启动',
@@ -51,6 +55,7 @@ export const EVENT_KIND_LABELS: Record<string, string> = {
   INCIDENT_FAILED: '排查流程异常中断',
 };
 
+/** LangGraph 各执行节点名到中文角色称谓的映射表。 */
 export const NODE_LABELS: Record<string, string> = {
   triage_supervisor: '分诊调度官',
   investigator_worker: '并行取证员',
@@ -61,21 +66,25 @@ export const NODE_LABELS: Record<string, string> = {
   finalize_report: '复盘报告生成',
 };
 
+/** 并行取证员分工标识到中文展示标签的映射表。 */
 export const INVESTIGATOR_LABELS: Record<string, string> = {
   observability: '可观测取证 (Metrics & Logs)',
   infra_data: '基础设施与数据层 (PG & Config)',
   runbook_rag: 'Runbook 知识库 (Hybrid RAG)',
 };
 
+/** 将 SSE 事件类型编码格式化为中文可读标题。 */
 export function formatEventTitle(kind: string): string {
   return EVENT_KIND_LABELS[kind] || kind;
 }
 
+/** 将 LangGraph 节点英文名格式化为“中文角色 (node)”标签。 */
 export function formatNodeLabel(node: string): string {
   const cn = NODE_LABELS[node];
   return cn ? `${cn} (${node})` : node;
 }
 
+/** 根据工单状态返回历史列表徽章的边框与配色样式。 */
 export function statusBadgeClass(status: string): string {
   switch (status) {
     case 'COMPLETED':
@@ -90,6 +99,7 @@ export function statusBadgeClass(status: string): string {
   }
 }
 
+/** 根据工单状态返回状态指示圆点样式（运行中或待审批状态带呼吸动画）。 */
 export function statusDotClass(status: string): string {
   switch (status) {
     case 'COMPLETED':
@@ -104,6 +114,7 @@ export function statusDotClass(status: string): string {
   }
 }
 
+/** 将工单状态码转换为中文可读状态文案。 */
 export function statusLabel(status: string): string {
   switch (status) {
     case 'COMPLETED':

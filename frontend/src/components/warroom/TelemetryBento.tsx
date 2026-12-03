@@ -2,11 +2,15 @@ import { Activity, Database, Gauge, Lock } from 'lucide-react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { LiveTelemetry, TelemetryPoint } from '../../types';
 
+/** TelemetryBento 组件入参。 */
 interface TelemetryBentoProps {
   telemetry: LiveTelemetry | null;
   series: TelemetryPoint[];
 }
 
+/**
+ * 实时遥测 Bento 指标网格：展示 5xx 错误率、P99 延迟、HikariCP 连接池、PG 锁状态及双轴实时趋势图。
+ */
 export default function TelemetryBento({ telemetry, series }: TelemetryBentoProps) {
   const errRatePct = (telemetry?.metrics.http_5xx_rate || 0) * 100;
   const p99Ms = Math.round((telemetry?.metrics.http_p99_seconds || 0) * 1000);

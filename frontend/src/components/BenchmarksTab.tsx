@@ -6,14 +6,19 @@ import AgentEvalPanel from './benchmarks/AgentEvalPanel';
 import ModelComparisonPanel from './benchmarks/ModelComparisonPanel';
 import RetrievalBenchmarkPanel from './benchmarks/RetrievalBenchmarkPanel';
 
+/** 评测看板子视图标签标识。 */
 type BenchmarkSection = 'retrieval' | 'agent' | 'models';
 
+/**
+ * 量化评测总览看板：加载并切换 RAG 检索、Agent E2E 及多模型横向对比三类报告面板。
+ */
 export default function BenchmarksTab() {
   const [reports, setReports] = useState<BenchmarksReportsMap>({});
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [section, setSection] = useState<BenchmarkSection>('retrieval');
 
+  /** 从后端 `/benchmarks/summary` 拉取最新评测 JSON 报告集合。 */
   const load = async () => {
     setErr(null);
     setLoading(true);

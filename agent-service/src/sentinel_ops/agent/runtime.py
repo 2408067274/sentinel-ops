@@ -1,4 +1,4 @@
-"""Runtime facade managing PostgresSaver checkpoints, metadata index, SSE events, and HITL resume."""
+"""协调 PostgresSaver 检查点、工单元数据索引、SSE 事件发射与 HITL 审批恢复的运行时门面。"""
 from __future__ import annotations
 
 from typing import Any
@@ -10,12 +10,17 @@ from .models import ApprovalDecision, IncidentInput
 
 
 class IncidentConflictError(Exception):
+    """工单已存在或当前状态不允许执行该操作时抛出的冲突异常（映射 HTTP 409）。"""
+
     def __init__(self, code: str):
+        """绑定标准冲突错误码。"""
         super().__init__(code)
         self.code = code
 
 
 class IncidentNotFoundError(Exception):
+    """查询或审批不存在的工单线程时抛出的异常（映射 HTTP 404）。"""
+
     pass
 
 
@@ -25,6 +30,7 @@ def _thread_config(
     *,
     phase: str = "investigate",
 ) -> dict[str, Any]:
+    """构造 LangGraph `thread_id` 与 LangSmith 运行标签/元数据配置。"""
     metadata: dict[str, Any] = {"incident_id": incident_id, "phase": phase}
     tags = ["sentinel-ops", f"phase:{phase}"]
     if inp is not None:
@@ -40,6 +46,7 @@ def _thread_config(
 
 
 def _format_snapshot(incident_id: str, snapshot: Any) -> dict[str, Any]:
+    """将 LangGraph StateSnapshot 规整为面向 API 的工单全量状态快照，识别中断审批状态。"""
     values = snapshot.values or {}
     pending_approval = None
     waiting = False
@@ -69,17 +76,21 @@ def _format_snapshot(incident_id: str, snapshot: Any) -> dict[str, Any]:
 
 
 class IncidentRuntime:
+    """封装多智能体状态图生命周期调用、事件广播与持久化状态同步的核心运行时。"""
+
     def __init__(
         self,
         graph: Any,
         event_store: IncidentEventStore | None = None,
         metadata_store: IncidentMetadataStore | None = None,
     ):
+        """注入已编译的 LangGraph 状态图、SSE 事件存储与元数据索引存储。"""
         self.graph = graph
         self.event_store = event_store
         self.metadata_store = metadata_store
 
     def start_incident(self, inp: IncidentInput) -> dict[str, Any]:
+        """同步执行工单调查与根因裁决流程，若触发高危修复则停在 `WAITING_APPROVAL` 中断点。"""
         config = _thread_config(inp.incident_id, inp, phase="investigate")
         existing = self.graph.get_state(config)
         if existing.values:
@@ -138,6 +149,7 @@ class IncidentRuntime:
         return formatted
 
     def get_incident(self, incident_id: str) -> dict[str, Any] | None:
+        """从 Checkpointer 读取并格式化指定工单的当前快照，不存在时返回 None。"""
         config = _thread_config(incident_id)
         snapshot = self.graph.get_state(config)
         if not snapshot.values:
@@ -145,6 +157,7 @@ class IncidentRuntime:
         return _format_snapshot(incident_id, snapshot)
 
     def approve_incident(self, incident_id: str, decision: ApprovalDecision) -> dict[str, Any]:
+        """校验工单处于 `interrupt` 等待态后，使用 `Command(resume=...)` 恢复状态图完成修复与复检。"""
         config = _thread_config(incident_id, phase="resume")
         snapshot = self.graph.get_state(config)
         if not snapshot.values:

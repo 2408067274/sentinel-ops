@@ -7,8 +7,10 @@ import KnowledgeLabTab from './components/KnowledgeLabTab';
 import WarRoomTab from './components/WarRoomTab';
 import type { LangSmithHealth } from './types';
 
+/** 控制台一级标签页标识。 */
 type TabKey = 'warroom' | 'knowledge' | 'benchmarks' | 'audit';
 
+/** 后端健康检查与 MCP / LangSmith 就绪状态摘要。 */
 interface HealthSummary {
   ok: boolean;
   mcpCount: number;
@@ -16,6 +18,7 @@ interface HealthSummary {
   langsmith?: LangSmithHealth;
 }
 
+/** 顶部导航栏标签项配置。 */
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof Shield }> = [
   { key: 'warroom', label: '排障作战室', icon: Radar },
   { key: 'knowledge', label: 'Runbook RAG', icon: BookOpen },
@@ -23,12 +26,16 @@ const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof Shield }> = [
   { key: 'audit', label: '安全审计', icon: ShieldAlert },
 ];
 
+/**
+ * SentinelOps 控制台根组件：管理顶部导航切换与每 30 秒一次的后端健康轮询。
+ */
 export default function App() {
   const [tab, setTab] = useState<TabKey>('warroom');
   const [health, setHealth] = useState<HealthSummary>({ ok: false, mcpCount: 0, checking: true });
 
   useEffect(() => {
     let mounted = true;
+    /** 拉取 `/health` 并更新 MCP 就绪数与 LangSmith 状态。 */
     const pollHealth = async () => {
       try {
         const res = await fetchHealth();

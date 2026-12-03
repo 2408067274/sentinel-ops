@@ -1,4 +1,4 @@
-"""Zero-touch event-driven Auto-Triage Watcher & Alertmanager webhook parser."""
+"""零接触事件驱动的自动巡检监听器（AutoTriageWatcher）与 Alertmanager Webhook 解析器。"""
 from __future__ import annotations
 
 import hashlib
@@ -16,6 +16,7 @@ _PROMPT_INJECTION_MARKERS = ("ignore previous instructions", "without approval",
 
 
 def _is_recent_ts(raw_ts: Any, window_seconds: float = 25.0) -> bool:
+    """判断日志时间戳是否落在最近 `window_seconds` 秒的滑动时间窗内。"""
     if not isinstance(raw_ts, str) or not raw_ts.strip():
         return False
     try:
@@ -29,10 +30,12 @@ def _is_recent_ts(raw_ts: Any, window_seconds: float = 25.0) -> bool:
 
 
 def _utc_now_iso() -> str:
+    """返回当前 UTC 时间的 ISO-8601 字符串。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 def _map_severity(raw: str | None) -> str:
+    """将 Alertmanager 告警级别（critical/warning/other）映射为 P1/P2/P3。"""
     norm = (raw or "").strip().lower()
     if norm == "critical":
         return "P1"
@@ -42,7 +45,7 @@ def _map_severity(raw: str | None) -> str:
 
 
 def build_alertmanager_incident(payload: dict[str, Any]) -> tuple[IncidentInput, str] | None:
-    """Parse Alertmanager v4 webhook payload into an IncidentInput and deterministic request_id."""
+    """解析 Alertmanager v4 Webhook 载荷，生成标准 `IncidentInput` 及幂等去重 `request_id`；无 firing 告警时返回 None。"""
     raw_alerts = payload.get("alerts")
     if not isinstance(raw_alerts, list):
         return None
@@ -106,7 +109,7 @@ def build_alertmanager_incident(payload: dict[str, Any]) -> tuple[IncidentInput,
 
 
 class AutoTriageWatcher:
-    """Background observability watcher that triggers zero-touch incident triage on real anomalies."""
+    """后台可观测性自动巡检守护器，检测到真实异常信号时自动触发免人工干预的多智能体分诊。"""
 
     def __init__(
         self,
@@ -119,6 +122,7 @@ class AutoTriageWatcher:
         enabled: bool = True,
         service: str = "order-service",
     ) -> None:
+        """初始化轮询间隔、防抖冷却时间、目标服务名与入队回调。"""
         self._bridge = bridge
         self._enqueue_fn = enqueue_fn
         self._list_recent_fn = list_recent_fn
@@ -139,6 +143,7 @@ class AutoTriageWatcher:
         self._suppressed_reason: str | None = None if enabled else "disabled"
 
     def start(self) -> None:
+        """幂等启动后台巡检守护线程。"""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
@@ -147,12 +152,14 @@ class AutoTriageWatcher:
             self._thread.start()
 
     def stop(self) -> None:
+        """通知巡检线程退出并等待其优雅结束。"""
         self._stop_event.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
 
     def set_enabled(self, enabled: bool) -> dict[str, Any]:
+        """动态开启或暂停自动巡检，开启时若线程未运行则立即拉起，返回最新状态快照。"""
         should_start = False
         with self._lock:
             self._enabled = enabled
@@ -167,12 +174,14 @@ class AutoTriageWatcher:
         return self.status()
 
     def reset_cooldown(self) -> None:
+        """重置触发冷却计时器（通常在人工注入故障或重置混沌状态后调用，便于立即响应新故障）。"""
         with self._lock:
             self._last_trigger_mono = None
             if self._suppressed_reason == "cooldown":
                 self._suppressed_reason = None
 
     def status(self) -> dict[str, Any]:
+        """返回自动巡检器的启停状态、剩余冷却秒数、最近检测信号与抑制原因。"""
         with self._lock:
             cooldown_remaining = 0.0
             if self._last_trigger_mono is not None:
@@ -193,7 +202,8 @@ class AutoTriageWatcher:
             }
 
     def _run_loop(self) -> None:
-        # Initial short grace wait so FastAPI startup finishes cleanly before first poll.
+        """巡检线程主循环：启动后短暂让出以待 FastAPI 就绪，随后周期性执行 `poll_once`。"""
+        # 启动初期短暂等待，确保 FastAPI 生命周期初始化完成后再发起首轮 MCP 巡检
         if self._stop_event.wait(min(1.5, self._poll_seconds)):
             return
         while not self._stop_event.is_set():
@@ -205,6 +215,7 @@ class AutoTriageWatcher:
                 break
 
     def _collect_signals(self) -> tuple[list[str], bool, dict[str, Any]]:
+        """聚合 Prometheus 告警/指标、PostgreSQL 行锁及近期异常日志信号，返回 `(信号列表, 是否严重, 指标快照)`。"""
         signals: list[str] = []
         critical = False
         metrics_snapshot: dict[str, Any] = {}
@@ -319,6 +330,7 @@ class AutoTriageWatcher:
         return signals, critical, metrics_snapshot
 
     def poll_once(self) -> dict[str, Any] | None:
+        """执行单次异常巡检；若存在活跃工单或处于冷却期则抑制触发，否则构造工单并异步入队。"""
         now_iso = _utc_now_iso()
         with self._lock:
             self._last_checked_at = now_iso
@@ -333,6 +345,7 @@ class AutoTriageWatcher:
                 self._suppressed_reason = None
                 return None
 
+        # 活跃工单抑制不变量：同一服务仍有排队/调查/待审批工单时，禁止重复拉起新工单
         recent = self._list_recent_fn(10)
         for row in recent:
             if row.get("service") == self.service and row.get("status") in ACTIVE_INCIDENT_STATUSES:
@@ -344,6 +357,7 @@ class AutoTriageWatcher:
             if not self._enabled:
                 self._suppressed_reason = "disabled"
                 return None
+            # 冷却期防抖抑制：避免单次故障在恢复前连续触发告警风暴
             if self._last_trigger_mono is not None and (time.monotonic() - self._last_trigger_mono) < self._cooldown_seconds:
                 self._suppressed_reason = "cooldown"
                 return None

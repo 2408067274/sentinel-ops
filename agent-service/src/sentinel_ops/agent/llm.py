@@ -1,4 +1,4 @@
-"""Synchronous OpenAI-compatible & DeepSeek LLM Gateway with strict structured JSON & tool-calling."""
+"""支持 DeepSeek 与 OpenAI 兼容后端的同步 LLM 网关，提供结构化 JSON 校验与工具调用能力。"""
 from __future__ import annotations
 
 import threading
@@ -15,7 +15,10 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class LLMError(Exception):
+    """封装模型网关请求失败、限流、超时或输出校验不通过的统一异常。"""
+
     def __init__(self, code: str, status: int = 502, detail: str | None = None):
+        """初始化标准错误码、映射 HTTP 状态码及错误详情。"""
         self.code = code
         self.status = status
         self.detail = detail or code
@@ -23,6 +26,7 @@ class LLMError(Exception):
 
 
 def _strip_json_fences(raw: str) -> str:
+    """剥离大模型输出中的 Markdown 代码块围栏或前后冗余文本，提取 JSON 对象主体。"""
     text = raw.strip()
     if text.startswith("```"):
         lines = text.splitlines()
@@ -37,7 +41,7 @@ def _strip_json_fences(raw: str) -> str:
 
 
 class LLMGateway:
-    """Thread-safe OpenAI-compatible gateway supporting DeepSeek and local vLLM/Qwen."""
+    """线程安全的 OpenAI 兼容大模型网关，同时支持 DeepSeek 与本地 vLLM/Qwen。"""
 
     def __init__(
         self,
@@ -45,6 +49,7 @@ class LLMGateway:
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
     ):
+        """初始化底层 `httpx.Client` 连接及并发信号量限制器。"""
         self.settings = settings
         self._owns_client = client is None
         self.client = client or httpx.Client(
@@ -57,6 +62,7 @@ class LLMGateway:
         self._limiter = threading.Semaphore(settings.model_max_concurrent)
 
     def close(self) -> None:
+        """关闭由本网关自建持有的 HTTP 客户端资源。"""
         if self._owns_client:
             self.client.close()
 
@@ -69,6 +75,7 @@ class LLMGateway:
         max_tokens: int = 1600,
         max_retries: int = 1,
     ) -> tuple[T, dict[str, Any]]:
+        """请求大模型返回符合指定 Pydantic Schema 的结构化 JSON，支持自动纠错重试。"""
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -137,6 +144,7 @@ class LLMGateway:
         *,
         max_tokens: int = 1600,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """执行单轮带 Function Calling 工具列表的对话补全并校验返回结构。"""
         payload: dict[str, Any] = {
             "model": self.settings.model_name,
             "temperature": 0,
@@ -181,7 +189,9 @@ class LLMGateway:
             return result_msg, usage
 
     def _request(self, payload: dict[str, Any]) -> tuple[Mapping[str, Any], dict[str, Any]]:
+        """向 `/chat/completions` 发送受并发信号量保护的 HTTP 请求并解析 token 用量。"""
         if self.settings.model_backend == "deepseek":
+            # DeepSeek 关闭思考模式以确保极速且稳定的 JSON / ToolCall 响应
             payload["thinking"] = {"type": "disabled"}
 
         api_key = self.settings.model_api_key.get_secret_value()

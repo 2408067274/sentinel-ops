@@ -2,6 +2,7 @@ import { ChevronDown, ChevronUp, Flame, History, Play, Terminal } from 'lucide-r
 import type { AutoTriageStatus, IncidentSummaryRow } from '../../types';
 import { FAULT_BUTTONS, PRESET_INCIDENTS, statusBadgeClass, statusDotClass, statusLabel } from './constants';
 
+/** ChaosControlRail 组件入参。 */
 interface ChaosControlRailProps {
   activeFlags: string[];
   autoTriage: AutoTriageStatus | null;
@@ -19,6 +20,9 @@ interface ChaosControlRailProps {
   onSelectIncident: (incidentId: string) => void;
 }
 
+/**
+ * 作战室左侧控制栏：提供混沌故障注入按钮矩阵、手动模拟告警表单与历史排障工单列表。
+ */
 export default function ChaosControlRail({
   activeFlags,
   autoTriage,

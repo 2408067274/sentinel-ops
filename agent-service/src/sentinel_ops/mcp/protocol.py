@@ -1,4 +1,4 @@
-"""Shared JSON-RPC 2.0 MCP Server base with strict Pydantic schema validation."""
+"""共享的 JSON-RPC 2.0 MCP Server 基座，提供严格的 Pydantic 参数校验与工具/资源分发能力。"""
 from __future__ import annotations
 
 import json
@@ -13,15 +13,18 @@ PROTOCOL_VERSION = "2024-11-05"
 
 
 class GuardedActionRejected(Exception):
-    """Raised when a guarded write tool lacks valid human approval."""
+    """当受保护的写操作工具缺少有效人工审批令牌时抛出的异常。"""
 
     def __init__(self, reason: str = "APPROVAL_REQUIRED"):
+        """初始化拒绝原因（默认 APPROVAL_REQUIRED）。"""
         super().__init__(reason)
         self.reason = reason
 
 
 @dataclass
 class MCPTool:
+    """MCP 工具定义封装，包含名称、参数模型、执行处理器及只读/写操作标记。"""
+
     name: str
     description: str
     args_model: type[BaseModel]
@@ -29,6 +32,7 @@ class MCPTool:
     guarded_write: bool = False
 
     def definition(self) -> dict[str, Any]:
+        """生成符合 MCP 规范的工具元信息及 JSON Schema。"""
         return {
             "name": self.name,
             "description": self.description,
@@ -42,6 +46,8 @@ class MCPTool:
 
 @dataclass
 class MCPResource:
+    """MCP 只读资源描述符，包含 URI、展示名称、说明与 MIME 类型。"""
+
     uri: str
     name: str
     description: str
@@ -49,17 +55,20 @@ class MCPResource:
 
 
 def _ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+    """构造标准 JSON-RPC 2.0 成功响应信封。"""
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
 def _err(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    """构造标准 JSON-RPC 2.0 错误响应信封。"""
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
 class MCPServer:
-    """Stateless JSON-RPC 2.0 MCP Server."""
+    """无状态 JSON-RPC 2.0 MCP Server，负责工具/资源注册、分发与 stdio 通信循环。"""
 
     def __init__(self, name: str, version: str = "0.1.0", *, read_only: bool = True):
+        """初始化服务端名称、版本与只读边界标识。"""
         self.name = name
         self.version = version
         self.read_only = read_only
@@ -68,13 +77,16 @@ class MCPServer:
         self._resource_reader: Callable[[str], str | None] | None = None
 
     def register_tool(self, tool: MCPTool) -> None:
+        """注册单个 MCP 工具到服务端分发映射表。"""
         self._tools[tool.name] = tool
 
     def register_resources(self, resources: list[MCPResource], reader: Callable[[str], str | None]) -> None:
+        """注册可暴露的资源列表及对应的 URI 内容读取回调。"""
         self._resources = resources
         self._resource_reader = reader
 
     def handle_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """解析并分发单条 JSON-RPC 2.0 请求（initialize/ping/tools/resources）。"""
         if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" or not isinstance(payload.get("method"), str):
             return _err(payload.get("id") if isinstance(payload, dict) else None, -32600, "Invalid JSON-RPC request")
 
@@ -129,6 +141,7 @@ class MCPServer:
         return _err(req_id, -32601, f"Method not found: {method}")
 
     def _call_tool(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        """校验工具参数、执行处理器并区分审批拒绝与普通运行时异常。"""
         name = params.get("name")
         raw_args = params.get("arguments") or {}
         if not isinstance(name, str) or not isinstance(raw_args, dict):
@@ -143,8 +156,10 @@ class MCPServer:
         try:
             result = tool.handler(args)
         except GuardedActionRejected as exc:
+            # 审批校验失败返回 JSON-RPC -32003 协议错误，与普通工具执行异常区分
             return _err(req_id, -32003, exc.reason)
         except Exception as exc:
+            # 工具执行期异常按 MCP 规范包装为 isError=True 的结构化结果返回调用方
             return _ok(
                 req_id,
                 {
@@ -163,6 +178,7 @@ class MCPServer:
         )
 
     def serve_stdio(self) -> None:
+        """持续从标准输入按行读取 JSON-RPC 请求并将响应写入标准输出。"""
         for line in sys.stdin:
             line = line.strip()
             if not line:

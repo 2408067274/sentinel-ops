@@ -2,12 +2,16 @@ import { Wrench } from 'lucide-react';
 import type { EvidenceRecord, SSEEventItem } from '../../types';
 import { formatEventTitle, formatNodeLabel } from './constants';
 
+/** ExecutionTimeline 组件入参。 */
 interface ExecutionTimelineProps {
   sseEvents: SSEEventItem[];
   evidenceById: Map<string, EvidenceRecord>;
   onSelectEvidence: (record: EvidenceRecord) => void;
 }
 
+/**
+ * AI 排查实时执行时间线：按 SSE 序号渲染节点调度与 MCP 工具调用事件，并支持点击 `evidence_id` 打开证据抽屉。
+ */
 export default function ExecutionTimeline({
   sseEvents,
   evidenceById,

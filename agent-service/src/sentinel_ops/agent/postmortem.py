@@ -1,4 +1,4 @@
-"""Postmortem-to-Runbook Draft Synthesizer grounded strictly in verified incident evidence."""
+"""严格基于已验证工单证据的故障复盘（Postmortem）到 Runbook 草稿合成器。"""
 from __future__ import annotations
 
 import json
@@ -47,6 +47,8 @@ Return JSON ONLY matching:
 
 
 class PostmortemDraftLLM(LLMContract):
+    """大模型生成复盘 Runbook 草稿时的结构化 JSON 输出契约。"""
+
     title: str = Field(min_length=4, max_length=200)
     symptoms: list[str] = Field(min_length=1, max_length=8)
     root_cause_signals: list[str] = Field(min_length=1, max_length=8)
@@ -58,6 +60,7 @@ class PostmortemDraftLLM(LLMContract):
     @field_validator("symptoms", "root_cause_signals", "remediation_steps", "keywords", mode="before")
     @classmethod
     def _coerce_lists(cls, value: Any) -> list[str]:
+        """规整症状、根因信号、修复步骤及关键词列表，兼容模型输出字典项的情况。"""
         return _coerce_str_items(
             value,
             dict_keys=("item", "summary", "text", "description", "step", "signal"),
@@ -67,11 +70,14 @@ class PostmortemDraftLLM(LLMContract):
     @field_validator("safe_actions", mode="before")
     @classmethod
     def _coerce_actions(cls, value: Any) -> list[str]:
+        """过滤并规整受控安全动作白名单，剔除未授权的动作名称。"""
         items = _coerce_str_items(value, dict_keys=("action", "name"), fallback_json=False)
         return [item for item in items if item in ALLOWED_RUNBOOK_SAFE_ACTIONS]
 
 
 class PostmortemDraftResponse(BaseModel):
+    """返回给前端复盘审阅弹窗的完整 Runbook 草稿响应模型。"""
+
     doc_id: str
     category: str
     title: str
@@ -89,12 +95,14 @@ class PostmortemDraftResponse(BaseModel):
 
 
 def _default_doc_id(incident_id: str) -> str:
+    """根据工单 ID 生成符合 Runbook 命名规范且长度受控的默认 `doc_id`。"""
     slug = _SAFE_SLUG_RE.sub("-", incident_id.lower()).strip("-")
     raw = f"rb-pm-{slug}" if slug else "rb-pm-incident"
     return raw[:80]
 
 
 def _collect_findings(snapshot: dict[str, Any]) -> list[str]:
+    """从工单快照的各调查员摘要中提取去重后的关键发现列表。"""
     findings: list[str] = []
     for summary in snapshot.get("investigator_summaries") or []:
         for f in summary.get("key_findings") or []:
@@ -105,7 +113,7 @@ def _collect_findings(snapshot: dict[str, Any]) -> list[str]:
 
 
 def build_deterministic_postmortem_draft(snapshot: dict[str, Any]) -> PostmortemDraftResponse:
-    """Build a purely evidence-grounded Runbook draft without requiring live LLM access."""
+    """不依赖实时大模型，纯基于工单裁决与取证快照构建确定性的复盘 Runbook 草稿。"""
     incident_id = str(snapshot.get("incident_id") or "unknown")
     verdict = snapshot.get("verdict") or {}
     triage = snapshot.get("triage_plan") or {}
@@ -177,7 +185,7 @@ def generate_postmortem_draft(
     *,
     use_llm: bool = True,
 ) -> PostmortemDraftResponse:
-    """Synthesize a human-reviewable Runbook draft from a resolved incident snapshot."""
+    """从已裁决的工单快照合成可供人工审阅发布的 Runbook 草稿；LLM 不可用或异常时自动回退至确定性草稿。"""
     fallback = build_deterministic_postmortem_draft(snapshot)
     if not use_llm or llm is None:
         return fallback

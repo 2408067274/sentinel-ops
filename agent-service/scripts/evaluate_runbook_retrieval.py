@@ -1,7 +1,7 @@
-"""Golden Dataset retrieval benchmark over live PostgreSQL pgvector (Phase 2).
+"""基于真实 PostgreSQL pgvector 的 Golden Dataset Runbook 检索基准评测脚本（Phase 2）。
 
-Compares BM25 vs pgvector Dense vs Hybrid RRF vs Hybrid RRF + Reranker on
-agent-service/evaluations/runbook-retrieval-golden.jsonl.
+对比 BM25、pgvector Dense、Hybrid RRF 与 Hybrid RRF + Reranker 四种检索模式在
+agent-service/evaluations/runbook-retrieval-golden.jsonl 上的召回与排序指标。
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ MODES: tuple[RetrievalMode, ...] = ("bm25", "pgvector_dense", "hybrid_rrf", "hyb
 
 
 def _percentile(values: list[float], p: float) -> float:
+    """计算延迟样本列表的指定百分位数（如 P50/P95），保留 3 位小数。"""
     if not values:
         return 0.0
     ordered = sorted(values)
@@ -32,6 +33,7 @@ def _percentile(values: list[float], p: float) -> float:
 
 
 def _ndcg_at_k(ranked_ids: list[str], expected: set[str], k: int) -> float:
+    """计算前 k 个检索结果的归一化折损累计增益（nDCG@k）。"""
     dcg = 0.0
     for rank, doc_id in enumerate(ranked_ids[:k], start=1):
         if doc_id in expected:
@@ -48,6 +50,7 @@ def evaluate_mode(
     *,
     candidate_pool: int = 12,
 ) -> dict:
+    """在指定检索模式下遍历评测集，统计 Recall@1/3/5、MRR@5、nDCG@5、延迟分位数及分类明细。"""
     r1 = r3 = r5 = 0
     mrr_total = 0.0
     ndcg_total = 0.0
@@ -122,6 +125,7 @@ def evaluate_mode(
 
 
 def main() -> None:
+    """加载语料与评测集、预热 pgvector 查询路径，输出四模式对比表及可选 JSON 报告。"""
     default_dataset = Path(__file__).resolve().parents[1] / "evaluations" / "runbook-retrieval-golden.jsonl"
     settings = Settings()
 
@@ -161,7 +165,7 @@ def main() -> None:
         if line.strip()
     ]
 
-    # Warm up pgvector connection & query path
+    # 预先执行一次稠密检索以预热 pgvector 连接与查询计划，避免首条查询拉高 P50/P95
     store.search("warmup", top_k=1, mode="pgvector_dense")
     results = [evaluate_mode(store, cases, mode, candidate_pool=args.candidate_pool) for mode in MODES]
 

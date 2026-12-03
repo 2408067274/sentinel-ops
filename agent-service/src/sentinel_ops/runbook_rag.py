@@ -1,4 +1,4 @@
-"""Audited SRE Runbook Hybrid RAG Engine (BM25 + PostgreSQL pgvector Dense + RRF + Reranker)."""
+"""经过人工审计的 SRE Runbook 混合检索 RAG 引擎（BM25 + pgvector 稠密检索 + RRF 融合 + 重排）。"""
 from __future__ import annotations
 
 import hashlib
@@ -26,8 +26,8 @@ _CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _PG_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 _DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9\-_]{2,119}$")
 
-# Domain-specific anchor map used ONLY by the offline projection baseline so zero-GPU
-# unit tests remain deterministic and self-contained. Real BGE-M3 uses OpenAICompatibleEmbedder.
+# 领域概念锚点映射仅用于离线投影基线，保证无 GPU 单测具备确定性；
+# 生产级 BGE-M3 稠密向量检索由 OpenAICompatibleEmbedder 承担。
 _OFFLINE_CONCEPT_MAP: dict[str, tuple[str, ...]] = {
     "row_lock": ("行锁", "for update", "pg_locks", "idle in transaction", "hikari", "连接池耗尽"),
     "slow_sql": ("慢sql", "全表扫描", "like", "payload", "pg_sleep", "索引"),
@@ -43,6 +43,8 @@ _OFFLINE_CONCEPT_MAP: dict[str, tuple[str, ...]] = {
 
 
 class RunbookDocument(BaseModel):
+    """单篇经过 SRE 审计的故障排查 Runbook 文档结构。"""
+
     doc_id: str
     category: str
     title: str
@@ -56,6 +58,7 @@ class RunbookDocument(BaseModel):
     version: str = "1.0"
 
     def searchable_text(self) -> str:
+        """拼接标题、分类、关键词、症状、根因信号与正文，生成用于索引与向量化的完整文本。"""
         return "\n".join(
             part
             for part in (
@@ -71,6 +74,8 @@ class RunbookDocument(BaseModel):
 
 
 class RunbookHit(BaseModel):
+    """单条 Runbook 检索命中结果，包含 BM25/Dense 排名、RRF 分数与重排分数。"""
+
     doc_id: str
     category: str
     title: str
@@ -89,6 +94,8 @@ class RunbookHit(BaseModel):
 
 
 class RunbookSearchResponse(BaseModel):
+    """Runbook 混合检索接口的完整响应结构，标注向量存储与模型后端来源。"""
+
     query: str
     mode: RetrievalMode
     vector_store: Literal["pgvector", "memory"]
@@ -98,6 +105,7 @@ class RunbookSearchResponse(BaseModel):
 
 
 def tokenize(text: str) -> list[str]:
+    """中英混合分词器：对 ASCII 标识符按分隔符拆分子词，对中文片段抽取 2-gram 与 3-gram。"""
     lowered = text.lower()
     tokens: list[str] = []
     for match in _ASCII_TOKEN_RE.findall(lowered):
@@ -119,7 +127,10 @@ def tokenize(text: str) -> list[str]:
 
 
 class BM25Index:
+    """基于内存倒排词频统计的 Okapi BM25 稀疏检索索引。"""
+
     def __init__(self, documents: list[RunbookDocument], k1: float = 1.5, b: float = 0.75):
+        """基于给定 Runbook 文档集预计算文档词频、平均长度与 IDF 权重。"""
         self.documents = documents
         self.k1 = k1
         self.b = b
@@ -141,6 +152,7 @@ class BM25Index:
         }
 
     def search(self, query: str, allowed_indices: set[int] | None = None) -> list[tuple[int, float]]:
+        """执行 BM25 关键词检索，支持通过 `allowed_indices` 按分类过滤文档子集。"""
         q_tokens = tokenize(query)
         if not q_tokens:
             return []
@@ -164,23 +176,29 @@ class BM25Index:
 
 
 class DenseEmbedder(Protocol):
+    """稠密向量编码器协议接口。"""
+
     backend_name: str
     dimension: int
 
-    def embed_texts(self, texts: list[str]) -> list[list[float]]: ...
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """批量将文本列表编码为固定维度的浮点向量列表。"""
+        ...
 
 
 class OfflineProjectionEmbedder:
-    """Deterministic 1024-dim offline baseline embedder.
+    """确定性的 1024 维离线投影基线编码器。
 
-    Explicitly labeled 'offline-projection-1024d' — never reported as BGE-M3.
+    明确标识为 `offline-projection-1024d`，绝不冒充真实 BGE-M3 语义模型。
     """
 
     def __init__(self, dimension: int = 1024):
+        """初始化离线哈希投影维度与后端标识名。"""
         self.dimension = dimension
         self.backend_name = f"offline-projection-{dimension}d"
 
     def _expand(self, text: str) -> list[str]:
+        """对输入文本分词并结合领域概念锚点表进行同义概念扩展。"""
         lowered = text.lower()
         expanded = list(tokenize(lowered))
         for anchor, terms in _OFFLINE_CONCEPT_MAP.items():
@@ -190,6 +208,7 @@ class OfflineProjectionEmbedder:
         return expanded
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """通过 blake2b 带符号哈希投影生成 L2 归一化的确定性稠密向量。"""
         vectors: list[list[float]] = []
         dim = self.dimension
         for text in texts:
@@ -208,7 +227,7 @@ class OfflineProjectionEmbedder:
 
 
 class OpenAICompatibleEmbedder:
-    """Calls an OpenAI-compatible /v1/embeddings endpoint (e.g. local RTX 4060 BGE-M3)."""
+    """调用 OpenAI 兼容 `/v1/embeddings` 接口的向量编码器（如本地 RTX 4060 部署的 BGE-M3）。"""
 
     def __init__(
         self,
@@ -219,6 +238,7 @@ class OpenAICompatibleEmbedder:
         dimension: int = 1024,
         batch_size: int = 24,
     ):
+        """配置 Embedding 服务端点、模型名、超时时间与分批大小。"""
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -228,6 +248,7 @@ class OpenAICompatibleEmbedder:
         self.backend_name = f"openai-compatible:{model}"
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """按 `batch_size` 分片请求远程 Embedding 接口并按输入索引顺序返回向量。"""
         if not texts:
             return []
         headers = {"Content-Type": "application/json"}
@@ -250,17 +271,22 @@ class OpenAICompatibleEmbedder:
 
 
 class Reranker(Protocol):
+    """候选文档重排器协议接口。"""
+
     backend_name: str
 
-    def rerank(self, query: str, candidates: list[RunbookDocument]) -> list[tuple[str, float]]: ...
+    def rerank(self, query: str, candidates: list[RunbookDocument]) -> list[tuple[str, float]]:
+        """根据查询相关性对候选文档打分并返回降序排列的 `(doc_id, score)` 列表。"""
+        ...
 
 
 class OfflineCrossFeatureReranker:
-    """Deterministic offline cross-feature reranker (explicitly labeled)."""
+    """确定性的离线交叉特征重排器（显式标识为离线回退后端）。"""
 
     backend_name = "offline-cross-feature"
 
     def rerank(self, query: str, candidates: list[RunbookDocument]) -> list[tuple[str, float]]:
+        """综合标题、关键词、症状与正文词面覆盖率及关键词精确匹配加分对候选重排。"""
         q_lower = query.lower()
         q_tokens = set(tokenize(q_lower))
         if not q_tokens:
@@ -284,9 +310,10 @@ class OfflineCrossFeatureReranker:
 
 
 class HttpReranker:
-    """Calls a BGE-Reranker-v2-m3 /rerank HTTP endpoint."""
+    """调用远程 BGE-Reranker-v2-m3 `/rerank` HTTP 服务的交叉编码重排器。"""
 
     def __init__(self, endpoint_url: str, model: str = "BAAI/bge-reranker-v2-m3", api_key: str = "", timeout: float = 45.0):
+        """配置重排服务的 URL、模型名、鉴权密钥与超时参数。"""
         self.endpoint_url = endpoint_url
         self.model = model
         self.api_key = api_key
@@ -294,6 +321,7 @@ class HttpReranker:
         self.backend_name = f"http-reranker:{model}"
 
     def rerank(self, query: str, candidates: list[RunbookDocument]) -> list[tuple[str, float]]:
+        """将查询与候选文档列表发往重排服务，返回按 `relevance_score` 降序的结果。"""
         if not candidates:
             return []
         headers = {"Content-Type": "application/json"}
@@ -315,6 +343,7 @@ class HttpReranker:
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
+    """计算两个等长向量之间的余弦相似度，零向量或长度不一致时返回 0.0。"""
     if len(a) != len(b) or not a:
         return 0.0
     dot = sum(x * y for x, y in zip(a, b))
@@ -326,6 +355,7 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 
 
 def rrf_fuse(ranked_lists: list[list[int]], *, k: int = 60) -> list[tuple[int, float]]:
+    """执行倒数排序融合（Reciprocal Rank Fusion），合并多路召回的文档索引排名。"""
     scores: dict[int, float] = {}
     for ranking in ranked_lists:
         for rank, doc_idx in enumerate(ranking, start=1):
@@ -336,7 +366,7 @@ def rrf_fuse(ranked_lists: list[list[int]], *, k: int = 60) -> list[tuple[int, f
 
 
 class PgVectorRunbookStore:
-    """Hybrid BM25 + PostgreSQL pgvector Dense + RRF + Reranker over audited SRE Runbooks."""
+    """基于 BM25 + PostgreSQL pgvector 稠密向量 + RRF + Reranker 的 Runbook 混合存储与检索引擎。"""
 
     def __init__(
         self,
@@ -349,6 +379,7 @@ class PgVectorRunbookStore:
         rrf_k: int = 60,
         table_name: str = "runbook_chunks",
     ):
+        """初始化文档库、BM25 索引、Embedding/Reranker 后端及可选的 PostgreSQL 存储连接。"""
         if not _PG_IDENT_RE.match(table_name):
             raise ValueError(f"Invalid PostgreSQL table_name: {table_name!r}")
         self.documents = list(documents)
@@ -377,6 +408,7 @@ class PgVectorRunbookStore:
         reranker: Reranker | None = None,
         table_name: str = "runbook_chunks",
     ) -> PgVectorRunbookStore:
+        """从内置 `knowledge/runbooks.json` 或指定语料路径加载初始 Runbook 知识库实例。"""
         if corpus_path is not None:
             raw = json.loads(Path(corpus_path).read_text(encoding="utf-8"))
         else:
@@ -393,9 +425,11 @@ class PgVectorRunbookStore:
 
     @property
     def _has_pg(self) -> bool:
+        """判断是否已配置可用的 PostgreSQL DSN 或连接池。"""
         return bool(self.postgres_dsn or self.pg_pool)
 
     def ensure_schema(self) -> None:
+        """确保 PostgreSQL `vector` 扩展、Runbook 向量表及 HNSW 余弦索引已就绪。"""
         dim = self.embedder.dimension
         tbl = self.table_name
         with pg_connection(self.postgres_dsn, self.pg_pool, register_pgvector=True) as conn:
@@ -424,7 +458,7 @@ class PgVectorRunbookStore:
                 )
 
     def sync_persisted_documents(self) -> int:
-        """Load any non-built-in persisted runbooks (e.g. postmortems) from PostgreSQL into memory/BM25."""
+        """从 PostgreSQL 同步非内置的持久化 Runbook（如复盘沉淀文档）到内存与 BM25 索引。"""
         if not self._has_pg:
             return 0
         tbl = self.table_name
@@ -452,6 +486,7 @@ class PgVectorRunbookStore:
         return added
 
     def index_corpus(self, force: bool = False) -> int:
+        """为全量 Runbook 语料生成向量并写入 pgvector（或内存向量缓存），已匹配当前模型时可跳过重建。"""
         if not self._has_pg:
             with self._lock:
                 self._memory_vectors = self.embedder.embed_texts([d.searchable_text() for d in self.documents])
@@ -503,7 +538,7 @@ class PgVectorRunbookStore:
         return len(docs_snapshot)
 
     def upsert_document(self, doc: RunbookDocument) -> dict[str, object]:
-        """Hot-upsert a reviewed RunbookDocument into PG pgvector, in-memory store, and BM25 index."""
+        """热更新或新增经人工审核的 Runbook 文档，同步刷新 pgvector、内存向量与 BM25 索引。"""
         if not _DOC_ID_RE.match(doc.doc_id):
             raise ValueError(f"Invalid doc_id: {doc.doc_id!r}")
 
@@ -562,7 +597,7 @@ class PgVectorRunbookStore:
         }
 
     def delete_document(self, doc_id: str) -> str:
-        """Delete a non-built-in runbook document from PG and in-memory indexes."""
+        """从 PostgreSQL 与内存索引中删除非内置的 Runbook 文档，内置基础文档受保护不可删。"""
         if doc_id in self._builtin_ids:
             return "builtin_protected"
 
@@ -590,7 +625,7 @@ class PgVectorRunbookStore:
         return "deleted"
 
     def list_documents(self) -> list[dict[str, object]]:
-        """List all indexed runbooks annotated with built-in vs postmortem origin."""
+        """列出当前全部已索引 Runbook 的摘要信息，并区分内置 (`builtin`) 与复盘 (`postmortem`) 来源。"""
         with self._lock:
             return [
                 {
@@ -606,6 +641,7 @@ class PgVectorRunbookStore:
             ]
 
     def _dense_search_pgvector(self, query: str, limit: int, category: str | None = None) -> list[tuple[int, float]]:
+        """基于 PostgreSQL pgvector 余弦距离操作符 (`<=>`) 执行 HNSW 近似近邻稠密检索。"""
         if not self._pg_indexed:
             self.index_corpus()
         tbl = self.table_name
@@ -642,6 +678,7 @@ class PgVectorRunbookStore:
         return results
 
     def _dense_search_memory(self, query: str, allowed_indices: set[int] | None = None) -> list[tuple[int, float]]:
+        """无 PostgreSQL 时基于内存缓存向量执行全量余弦相似度检索。"""
         if self._memory_vectors is None:
             self._memory_vectors = self.embedder.embed_texts([d.searchable_text() for d in self.documents])
         q_vec = self.embedder.embed_texts([query])[0]
@@ -656,10 +693,12 @@ class PgVectorRunbookStore:
         return scored
 
     def get_document(self, doc_id: str) -> RunbookDocument | None:
+        """按 `doc_id` 线程安全地查询单篇 Runbook 文档详情。"""
         with self._lock:
             return self._by_id.get(doc_id)
 
     def list_categories(self) -> list[dict]:
+        """统计并返回各故障分类及其包含的 Runbook 文档数量。"""
         with self._lock:
             counts: Counter[str] = Counter(doc.category for doc in self.documents)
         return [{"category": cat, "document_count": count} for cat, count in sorted(counts.items())]
@@ -673,6 +712,7 @@ class PgVectorRunbookStore:
         category: str | None = None,
         candidate_pool: int = 12,
     ) -> RunbookSearchResponse:
+        """按指定模式执行 Runbook 检索（纯 BM25 / 纯稠密 / RRF 融合 / RRF+重排）并上报追踪 Span。"""
         with langsmith_span(
             "rag.runbook_search",
             run_type="retriever",

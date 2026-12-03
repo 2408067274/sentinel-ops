@@ -2,11 +2,15 @@ import { useEffect, useState } from 'react';
 import { Check, CheckCircle2, Clock, Copy, Server, X, XCircle } from 'lucide-react';
 import type { EvidenceRecord } from '../types';
 
+/** EvidenceDrawer 组件入参。 */
 interface EvidenceDrawerProps {
   evidence: EvidenceRecord | null;
   onClose: () => void;
 }
 
+/**
+ * 右侧滑出式证据详情抽屉：展示单条 `evidence_id` 对应的 MCP 工具入参、原始输出与一键复制功能，支持 Esc 关闭。
+ */
 export default function EvidenceDrawer({ evidence, onClose }: EvidenceDrawerProps) {
   const [copied, setCopied] = useState(false);
 
@@ -39,6 +43,7 @@ export default function EvidenceDrawer({ evidence, onClose }: EvidenceDrawerProp
     2,
   );
 
+  /** 将当前证据完整 JSON 写入剪贴板并展示短暂成功反馈。 */
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(fullPayload);

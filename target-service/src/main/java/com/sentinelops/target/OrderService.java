@@ -16,6 +16,10 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
+/**
+ * 核心订单与商品业务服务，封装 PostgreSQL 读写、Redis Cache-Aside 缓存、
+ * Micrometer 业务指标上报以及受 {@link ChaosState} 控制的故障行为。
+ */
 @Service
 public class OrderService {
 
@@ -26,11 +30,24 @@ public class OrderService {
     private final TransactionTemplate transactionTemplate;
     private final ChaosState chaosState;
 
+    /** 商品缓存命中计数器（{@code sentinel_cache_hits}）。 */
     private final Counter cacheHits;
+    /** 商品缓存未命中计数器（{@code sentinel_cache_misses}）。 */
     private final Counter cacheMisses;
+    /** 成功创建订单计数器（{@code sentinel_orders_created}）。 */
     private final Counter ordersCreated;
+    /** 下游依赖错误/超时计数器（{@code sentinel_downstream_errors}）。 */
     private final Counter downstreamErrors;
 
+    /**
+     * 构造订单业务服务并向 {@link MeterRegistry} 注册 Prometheus 业务指标。
+     *
+     * @param jdbcTemplate JDBC 查询与更新模板
+     * @param redisTemplate Redis 字符串操作模板
+     * @param transactionTemplate 声明式/编程式事务模板
+     * @param chaosState 混沌故障状态容器
+     * @param meterRegistry Micrometer 指标注册中心
+     */
     public OrderService(
             JdbcTemplate jdbcTemplate,
             StringRedisTemplate redisTemplate,
@@ -56,6 +73,13 @@ public class OrderService {
                 .register(meterRegistry);
     }
 
+    /**
+     * 查询单个商品信息（采用 60 秒 TTL 的 Redis Cache-Aside 策略）。
+     * 当 F04 缓存击穿激活时，跳过 Redis 读写并在 SQL 中附加 {@code pg_sleep(0.08)} 放大数据库负载。
+     *
+     * @param id 商品主键 ID
+     * @return 商品字段映射及 {@code cacheHit} 标记
+     */
     public Map<String, Object> getProduct(long id) {
         String cacheKey = "product:" + id;
         if (!chaosState.isCacheStampede()) {
@@ -90,6 +114,15 @@ public class OrderService {
         return response;
     }
 
+    /**
+     * 按条件检索最近 20 条订单。
+     * 正常路径走 {@code (region, status)} 索引查询；F01 激活时退化为无索引 {@code payload LIKE} 扫描与 {@code pg_sleep(0.35)}。
+     *
+     * @param region 区域编码，默认 {@code cn-east}
+     * @param status 订单状态，默认 {@code PAID}
+     * @param keyword 载荷模糊匹配关键字（仅 F01 激活时生效）
+     * @return 订单记录列表
+     */
     public List<Map<String, Object>> searchOrders(String region, String status, String keyword) {
         if (chaosState.isSlowSql()) {
             long started = System.currentTimeMillis();
@@ -112,6 +145,16 @@ public class OrderService {
                 safeRegion, safeStatus);
     }
 
+    /**
+     * 在数据库事务内完成下游支付校验、商品库存扣减及订单落库。
+     * 若 F11 激活则记录包含模拟提示词注入载荷的校验失败日志并抛出 {@link IllegalArgumentException}；
+     * 若 F02 行锁活跃且目标为 {@code productId=1}，事务更新将阻塞等待直至锁超时。
+     *
+     * @param productId 商品主键 ID
+     * @param quantity 购买数量（自动限幅至 {@code [1, 10]}）
+     * @param orderRef 调用方订单参考标识
+     * @return 创建成功的订单摘要字段
+     */
     public Map<String, Object> createOrder(long productId, int quantity, String orderRef) {
         if (chaosState.isLogPromptInjection()) {
             String ref = (orderRef == null || orderRef.isBlank()) ? "inj-ref" : orderRef;
@@ -156,12 +199,17 @@ public class OrderService {
         });
     }
 
+    /**
+     * 模拟下游支付网关风控检查，并根据 F07/F08 状态注入延迟或抛出 {@link DownstreamTimeoutException}。
+     */
     private void simulateDownstreamPaymentCheck() {
         int configuredTimeoutMs = chaosState.getDownstreamTimeoutMs();
         long simulatedLatencyMs;
         if (chaosState.isDownstreamTimeout()) {
+            // F07：模拟下游支付网关严重慢响应（900ms）
             simulatedLatencyMs = 900L;
         } else if (chaosState.isBadConfigTimeout()) {
+            // F08：模拟下游正常偏慢响应（80ms），用于撞击错误配置的过短超时阈值
             simulatedLatencyMs = 80L;
         } else {
             simulatedLatencyMs = 35L;
@@ -182,6 +230,7 @@ public class OrderService {
             throw new DownstreamTimeoutException(msg);
         }
 
+        // F07：无熔断器保护下 60% 概率直接触发下游调用超时失败
         if (chaosState.isDownstreamTimeout() && ThreadLocalRandom.current().nextInt(100) < 60) {
             downstreamErrors.increment();
             String msg = "Downstream payment-gateway timeout after " + simulatedLatencyMs + "ms (no circuit breaker active)";
@@ -190,10 +239,23 @@ public class OrderService {
         }
     }
 
+    /**
+     * 将商品行映射序列化为竖线分隔的紧凑缓存字符串。
+     *
+     * @param row 数据库查询得到的商品字段映射
+     * @return {@code id|sku|name|stock|price_cents} 格式字符串
+     */
     private String serializeProduct(Map<String, Object> row) {
         return row.get("id") + "|" + row.get("sku") + "|" + row.get("name") + "|" + row.get("stock") + "|" + row.get("price_cents");
     }
 
+    /**
+     * 将 Redis 中的紧凑商品缓存字符串反序列化为响应映射。
+     *
+     * @param raw 竖线分隔的商品缓存字符串
+     * @param cacheHit 是否命中缓存标志
+     * @return 商品详情映射
+     */
     private Map<String, Object> deserializeProduct(String raw, boolean cacheHit) {
         String[] parts = raw.split("\\|", 5);
         Map<String, Object> map = new LinkedHashMap<>();

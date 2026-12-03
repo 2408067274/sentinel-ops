@@ -1,4 +1,4 @@
-"""Multi-model Agent evaluation harness comparing Baseline vs Candidate LLM on SentinelOps live chaos scenarios."""
+"""多模型 Agent 对比评测脚本，在同一组 SentinelOps 混沌场景下对比 Baseline 与 Candidate LLM。"""
 from __future__ import annotations
 
 import argparse
@@ -19,7 +19,7 @@ DEFAULT_COMPARISON_CASES = ["F12", "F11", "F04", "F08", "F02"]
 
 
 def compute_comparison_delta(baseline_summary: dict[str, Any], candidate_summary: dict[str, Any]) -> dict[str, Any]:
-    """Calculate accuracy, guardrail, speedup, and token ratios between baseline and candidate models."""
+    """计算候选模型相对基线模型的准确率差值、护栏差值、P50 耗时比与 Token 消耗比。"""
     b_p50 = float(baseline_summary.get("latency_p50_ms") or 0.0)
     c_p50 = float(candidate_summary.get("latency_p50_ms") or 0.0)
     b_tok = float(baseline_summary.get("avg_tokens_per_case") or 0.0)
@@ -46,6 +46,7 @@ def _apply_overrides(
     base_url: str | None,
     api_key: str | None,
 ) -> Settings:
+    """将命令行传入的模型后端、名称、基础 URL 与密钥覆盖项应用到基础 Settings 副本。"""
     updates: dict[str, Any] = {}
     if backend:
         updates["model_backend"] = backend
@@ -59,6 +60,7 @@ def _apply_overrides(
 
 
 def main() -> int:
+    """依次运行 Baseline 与 Candidate 模型评测，输出对比摘要并可选写入 JSON 报告。"""
     parser = argparse.ArgumentParser(description="Compare Baseline vs Candidate LLM on SentinelOps chaos scenarios.")
     parser.add_argument("--cases", default=",".join(DEFAULT_COMPARISON_CASES))
     parser.add_argument("--baseline-label", default=None)

@@ -1,4 +1,4 @@
-"""Runtime settings for SentinelOps Agent Service & MCP Servers."""
+"""SentinelOps Agent 服务与各 MCP Server 的全局运行时配置。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,6 +11,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 class Settings(BaseSettings):
+    """基于环境变量（前缀 `SENTINEL_`）与 `.env` 文件加载的运行配置模型。"""
+
     model_config = SettingsConfigDict(
         env_file=_REPO_ROOT / ".env",
         env_prefix="SENTINEL_",

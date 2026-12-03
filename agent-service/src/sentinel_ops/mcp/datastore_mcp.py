@@ -1,4 +1,4 @@
-"""Read-only PostgreSQL & Redis diagnostics MCP server (datastore-mcp)."""
+"""只读 PostgreSQL 与 Redis 诊断 MCP Server（datastore-mcp），严格禁止写表、杀进程或删键操作。"""
 from __future__ import annotations
 
 import redis
@@ -11,11 +11,15 @@ from .protocol import MCPServer, MCPTool
 
 
 class ActivityArgs(BaseModel):
+    """查询 PostgreSQL 活动会话的工具参数模型。"""
+
     model_config = ConfigDict(extra="forbid")
     include_idle: bool = False
 
 
 class EmptyArgs(BaseModel):
+    """无入参工具的严格空参数模型（禁止额外字段）。"""
+
     model_config = ConfigDict(extra="forbid")
 
 
@@ -25,9 +29,12 @@ def build_datastore_mcp(
     pg_pool: ConnectionPool | None = None,
     redis_client: redis.Redis | None = None,
 ) -> MCPServer:
+    """构建并注册只读的 datastore-mcp 服务端实例。"""
+    # 只读诊断边界：所有终止连接/删键等写操作统一收敛在 remediation-mcp 并受审批守卫
     server = MCPServer("datastore-mcp", read_only=True)
 
     def inspect_pg_activity(args: ActivityArgs) -> dict:
+        """查询当前数据库除自身外的会话状态、等待事件、耗时及前 240 字符 SQL。"""
         sql = """
             SELECT pid,
                    usename,
@@ -63,6 +70,7 @@ def build_datastore_mcp(
         return {"active_session_count": len(sessions), "sessions": sessions}
 
     def inspect_pg_locks(_args: EmptyArgs) -> dict:
+        """基于 `pg_blocking_pids` 识别行锁/表锁阻塞链与根阻塞源 PID，并列出未授锁明细。"""
         sql = """
             SELECT blocked.pid AS blocked_pid,
                    blocked.state AS blocked_state,
@@ -133,6 +141,8 @@ def build_datastore_mcp(
         }
 
     def inspect_redis_stats(_args: EmptyArgs) -> dict:
+        """采集 Redis 键空间命中率、内存占用、淘汰数与最近 5 条慢查询日志。"""
+        # 仅释放函数内临时创建的 Redis 连接；外部注入的共享客户端交由调用方管理
         owns_client = redis_client is None
         client = (
             redis_client

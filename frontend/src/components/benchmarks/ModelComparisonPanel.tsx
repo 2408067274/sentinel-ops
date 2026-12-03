@@ -2,10 +2,14 @@ import { Cpu, Gauge, Scale, Zap } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { ModelComparisonReport } from '../../types';
 
+/** ModelComparisonPanel 组件入参。 */
 interface Props {
   report?: ModelComparisonReport;
 }
 
+/**
+ * 多模型横向对比面板：对比 Baseline 与 Candidate 模型在核心场景上的 RCA 准确率、延迟加速比与 Token 消耗比。
+ */
 export default function ModelComparisonPanel({ report }: Props) {
   if (!report) {
     return (
